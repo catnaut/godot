@@ -37,6 +37,7 @@
 #include "core/io/file_access.h"
 #include "core/io/json.h"
 #include "core/os/os.h"
+#include "core/templates/safe_refcount.h"
 #include "drivers/metal/metal3_objects.h"
 
 #include <algorithm>
@@ -52,6 +53,7 @@ constexpr uint32_t CAPTURE_SCHEMA_VERSION = 1;
 constexpr uint64_t MAX_CAPTURE_COUNT = 256;
 constexpr uint64_t STAGING_ROW_ALIGNMENT = 256;
 constexpr uint64_t SHUTDOWN_WAIT_MSEC = 30000;
+static SafeNumeric<uint64_t> capture_temp_file_counter;
 
 struct CaptureFrameResult {
 	uint64_t present_sequence = 0;
@@ -120,20 +122,38 @@ struct CaptureFrameResult {
 };
 
 static Error write_buffer_atomic(const String &p_path, const uint8_t *p_data, uint64_t p_size) {
-	const String temporary_path = p_path + ".tmp";
+	const String temporary_path = vformat("%s.%d.%d.%d.tmp", p_path, OS::get_singleton()->get_process_id(), OS::get_singleton()->get_ticks_usec(), capture_temp_file_counter.increment());
 	Error error = OK;
 	Ref<FileAccess> file = FileAccess::open(temporary_path, FileAccess::WRITE, &error);
 	if (error != OK || file.is_null()) {
 		return error != OK ? error : ERR_CANT_CREATE;
 	}
 
-	if (p_size > 0 && !file->store_buffer(p_data, p_size)) {
-		file->close();
-		DirAccess::remove_absolute(temporary_path);
-		return ERR_CANT_CREATE;
-	}
+	const bool write_succeeded = p_size == 0 || file->store_buffer(p_data, p_size);
 	file->flush();
+	const Error write_error = file->get_error();
 	file->close();
+	if (!write_succeeded || write_error != OK) {
+		DirAccess::remove_absolute(temporary_path);
+		return write_error != OK ? write_error : ERR_FILE_CANT_WRITE;
+	}
+
+	bool temporary_file_valid = false;
+	Error read_error = OK;
+	Ref<FileAccess> read_file = FileAccess::open(temporary_path, FileAccess::READ, &read_error);
+	if (read_error == OK && read_file.is_valid()) {
+		temporary_file_valid = read_file->get_length() == p_size;
+		if (temporary_file_valid && p_size > 0) {
+			read_file->seek(p_size - 1);
+			uint8_t last_byte = 0;
+			temporary_file_valid = read_file->get_buffer(&last_byte, 1) == 1 && last_byte == p_data[p_size - 1];
+		}
+	}
+	read_file.unref();
+	if (!temporary_file_valid) {
+		DirAccess::remove_absolute(temporary_path);
+		return ERR_FILE_CANT_WRITE;
+	}
 
 	error = DirAccess::rename_absolute(temporary_path, p_path);
 	if (error != OK) {
