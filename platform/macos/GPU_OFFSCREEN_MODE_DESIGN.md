@@ -1,12 +1,29 @@
-# macOS GPU Offscreen Mode: Metal and RenderingDevice architecture audit
+# macOS GPU Offscreen Mode: startup, Metal, and RenderingDevice design
 
-Status: design only; no implementation is included in this change.
+Status: proposed implementation plan; no implementation is included in this
+change.
 
 Audited revision: Godot `4.7.1-stable` (`a13da4f`).
 
 ## Goal and invariants
 
-The target mode is a macOS-only GPU offscreen runtime mode. It must use the normal Metal `RenderingDevice` and Forward+ renderer, but it must never create an `NSWindow`, `CAMetalLayer`, or `CAMetalDrawable`, and it must never issue a native present operation.
+The target mode is a macOS-only GPU offscreen runtime mode. It must use the
+normal Metal `RenderingDevice` and Forward+ renderer, but it must never call an
+`NSWindow` or `NSPanel` initializer, create a display `CAMetalLayer`, acquire a
+`CAMetalDrawable`, create a rendering-context Surface/swapchain, or issue a
+native present operation. Creating a window and hiding, minimizing, ordering
+out, or making it transparent later is not an implementation of this contract.
+
+The public spelling is `--gpu-offscreen`; the internal `DisplayServer` name is
+`macos-offscreen`. Explicit `--display-driver macos-offscreen` selects the same
+startup path. A project setting cannot select the mode because the macOS OS
+implementation is chosen before project settings are loaded.
+
+The first implementation scope is arm64 macOS, Metal, ordinary project
+execution, Forward+, and SDR output. Editor/project-manager entry, OpenGL, XR
+and additional outputs, x86 macOS, and HDR display emulation must fail clearly
+before a regular display driver can be tried. They can be added deliberately
+after the core mode is proven.
 
 The implementation must preserve these invariants:
 
@@ -17,6 +34,10 @@ The implementation must preserve these invariants:
 5. Frame submission is retained, but native display presentation is absent by construction.
 6. The completed output is an ordinary `RenderingDevice` texture that can be read back or saved.
 7. The mode is explicit and is not an alias for `--headless`, the dummy renderer, a hidden window, or the existing `GODOT_MTL_OFF_SCREEN` experiment.
+8. Startup is fail-closed: an error cannot fall back to the regular `macos`
+   display driver or create AppKit error UI.
+9. The process never calls `[NSApplication sharedApplication]`, activates the
+   application, claims focus, or builds regular application menus.
 
 ## Executive conclusion
 
@@ -25,6 +46,98 @@ Metal device and `RenderingDevice` initialization already work without a display
 The recommended seam is therefore **an offscreen screen/output implemented inside `RenderingDevice` with ordinary RD textures and framebuffers, not a Metal `Surface` or swapchain**. A logical macOS display backend can keep `MAIN_WINDOW_ID` and its size semantics while never calling `RenderingContextDriver::window_create()`. The renderer can still call `draw_viewports(true)` and execute the existing final blit into the offscreen framebuffer. Because no swapchain is acquired or added to `Frame::swap_chains_to_present`, normal command buffers are submitted but `command_queue_execute_and_present()` and all drawable APIs are unreachable.
 
 This is a smaller and safer long-term seam than repairing the current Metal `SurfaceOffscreen`: it provides normal RID lifetime and hazard tracking, makes readback straightforward, preserves the final compositor shader, and leaves native Metal window presentation unchanged.
+
+## Current macOS startup and server selection
+
+### Process and OS selection happen before `Main::setup()`
+
+The macOS entry point has an early decision which the generic command-line
+parser cannot make later:
+
+1. `platform/macos/godot_main_macos.mm::main()` performs a preliminary scan for
+   `--embedded`, strings in `OS_MacOS::headless_args`, and the
+   `--display-driver headless` pair. It constructs `OS_MacOS_Embedded`,
+   `OS_MacOS_Headless`, or `OS_MacOS_NSApp` before `Main::setup()` parses the
+   complete command line.
+2. `OS_MacOS_NSApp::OS_MacOS_NSApp()` in `platform/macos/os_macos.mm` calls
+   `[GodotApplication sharedApplication]`, selects the regular activation
+   policy, installs the application delegate, and builds application menus.
+   `OS_MacOS_NSApp::run()` then enters `[NSApp run]`. A strict offscreen process
+   must never take this branch.
+3. `platform/macos/godot_application_delegate.mm::GodotApplicationDelegate::
+   applicationDidFinishLaunching:` calls `OS_MacOS_NSApp::start_main()`.
+   `start_main()` runs `Main::setup()`, `Main::start()`, initializes the
+   `MainLoop`, and installs a CFRunLoop observer which calls
+   `Main::iteration()`.
+4. `OS_MacOS_Headless::run()` and `OS_MacOS_Embedded::run()` already
+   demonstrate the required alternative shape: setup/start, a manual
+   `Main::iteration()` and CFRunLoop loop, then `MainLoop::finalize()` and
+   `Main::cleanup()`. Embedded startup also transforms the process to a
+   background application in `godot_main_macos.mm::main()`.
+5. The `OS_MacOS::create_instance()` (`create_instance()`) override chooses
+   direct Unix process creation only
+   when an argument matches `OS_MacOS::headless_args`; other bundled launches
+   use LaunchServices. Both offscreen spellings must use the early/direct route
+   so restarts and child instances cannot re-enter normal application startup.
+
+`OS_MacOS::OS_MacOS()` currently registers `DisplayServerMacOS`
+unconditionally. That is unsafe for a strict mode: even if offscreen creation
+fails later, generic fallback can instantiate the regular display server. The
+offscreen OS class must therefore use a constructor/registration path which
+does not register the regular `macos` driver.
+
+### Generic command-line parsing and fallback
+
+`main/main.cpp` contains the authoritative full parse:
+
+- `NULL_DISPLAY_DRIVER` is `headless`, and `--headless` also forces Dummy
+  audio.
+- `EMBEDDED_DISPLAY_DRIVER` is `embedded`, and `--embedded` selects it only on
+  macOS.
+- `Main::setup()` parses `--display-driver`, rendering method, rendering
+  driver, and window resolution. The normal arm64 macOS RenderingDevice driver
+  is Metal.
+- `Main::setup2()` creates the selected `DisplayServer`. On failure it
+  currently tries every registered non-headless display server. Explicit
+  offscreen selection must disable this fallback; otherwise a Metal or factory
+  error can silently instantiate `DisplayServerMacOS` and an `NSWindow`.
+- After server setup, `Main::setup2()` calls `DisplayServer::show_window()`
+  when subwindows are supported and initializes `RenderingServerDefault`.
+
+The normal path then calls `DisplayServerMacOS::_create_window()`, allocates
+`GodotWindow`/`GodotContentView`, and reaches
+`platform/macos/godot_content_view.mm::GodotContentView::makeBackingLayer()`,
+which returns a `CAMetalLayer`.
+`DisplayServerMacOS::show_window()` calls
+`GodotApplication::activateApplication()` and orders the native window front.
+The offscreen branch must occur before all of those operations, not inside
+`show_window()`.
+
+### Draw eligibility is not native-present eligibility
+
+`main/main.cpp::Main::iteration()` computes `wants_present` from
+`DisplayServer::can_any_window_draw()` or additional outputs and decides
+whether to call `RenderingServer::draw(wants_present, ...)`. Despite the
+variable name, the boolean controls more than native presentation:
+
+- `servers/rendering/rendering_server_default.cpp::RenderingServerDefault::_draw()`
+  performs scene and particle work, then passes it to
+  `servers/rendering/renderer_viewport.cpp::RendererViewport::draw_viewports()`;
+- eligible viewports render independently, but their final
+  render-target-to-screen blits run only when `p_swap_buffers` is true; and
+- `RendererCompositorRD::end_frame()` passes the same value to
+  `RenderingDevice::swap_buffers(p_present)`.
+
+`RenderingDevice::swap_buffers(false)` can still submit GPU work, so
+`RendererViewport::draw_viewports(false)` is useful for an early
+root-viewport-only vertical slice. It is not the final parity architecture,
+because it suppresses the final compositor blit. The final texture-backed
+output keeps logical draw eligibility true and passes
+`p_swap_buffers=true`; native presentation is absent because the output kind
+has no Surface/swapchain and contributes nothing to
+`Frame::swap_chains_to_present`. Do not introduce a
+`can_any_window_present()` result that passes false and accidentally removes
+required final-output work.
 
 ## Current Metal and display path
 
@@ -132,10 +245,14 @@ Calling `swap_buffers(false)` is not sufficient if a screen swapchain is still u
 
 ### The existing `GODOT_MTL_OFF_SCREEN` path is not true offscreen
 
-`drivers/metal/rendering_context_driver_metal.cpp:242-394` defines `SurfaceOffscreen`, selected by the `GODOT_MTL_OFF_SCREEN=1` environment variable at lines 396-403. It is unsuitable for this feature:
+`drivers/metal/rendering_context_driver_metal.cpp:242-394` defines
+`drivers/metal/rendering_context_driver_metal.cpp::SurfaceOffscreen`, selected
+by the `GODOT_MTL_OFF_SCREEN=1` environment variable at lines 396-403. It is
+unsuitable for this feature:
 
 - Its constructor still requires and configures a `CA::MetalLayer` (`SurfaceOffscreen::SurfaceOffscreen()`, lines 254-263).
-- It calls `layer->nextDrawable()` periodically at lines 346-355.
+- It calls `layer->nextDrawable()` (the `nextDrawable()` API) periodically at
+  lines 346-355.
 - It calls `presentDrawable()` at lines 360-371.
 - Its residency set is obtained from the layer at lines 390-392.
 - It uses a fixed three-slot ring instead of `p_desired_framebuffer_count`.
@@ -246,31 +363,74 @@ Reading only the viewport texture is useful, but it is not always byte-equivalen
 
 | Existing path | Real GPU/RD | Scene Forward+ | Final blit parity | Native window-free | Reusable conclusion |
 | --- | --- | --- | --- | --- | --- |
-| `DisplayServerHeadless` | No normal renderer | No | No | Yes | Explicitly disallowed and rejected by `can_create_rendering_device()` |
+| `OS_MacOS_Headless` / `DisplayServerHeadless` | No normal renderer | No | No | Yes | Reuse the manual OS loop and no-op UI shape only; `DisplayServerHeadless::get_rendering_drivers_func()` exposes `dummy`, its factory chooses `RasterizerDummy`, logical sizes are empty, `can_any_window_draw() == false`, and it is rejected by `can_create_rendering_device()` |
+| `OS_MacOS_Embedded` / `DisplayServerMacOSEmbedded` | Yes | Yes | Different transport | **No** | Reuse the background-startup and virtual-window ideas only; it is tools-only and still creates a `CAMetalLayer`, Metal Surface/swapchain, and `CAContext` |
 | Local RD (`create_local_device`, Betsy, Lightmapper) | Yes | Not a main scene renderer | N/A | Yes | Proves Metal/RD/compute/readback need no Surface |
 | Viewport/SubViewport render target | Yes | Yes | Before final screen blit | Yes when used independently | Reuse normal render-target and readback machinery |
-| MovieWriter capture | Yes | Yes | Before final screen blit | No, currently attached to main screen | Reuse logical viewport lookup/capture pattern |
+| `--write-movie` / MovieWriter capture | Yes | Yes | Before final screen blit | No, currently attached to main screen | Reuse logical viewport lookup/capture pattern |
 | Web `OFFSCREEN_FRAMEBUFFER` | GL/Emscripten-specific | Different backend | Different | Platform-specific | Not a Metal/RD seam |
 | Metal `GODOT_MTL_OFF_SCREEN` | Yes | Yes | Sometimes | **No** | Do not use; it still creates/uses/presents a drawable |
+| `--disable-render-loop` | Driver-dependent | Stops automatic scene rendering | No | No guarantee | Not reusable: it disables the render loop rather than removing native presentation |
 
 There is no existing generic RD main-output abstraction that is both screen-less and retains the final compositor blit. That is the missing seam.
 
 ## Recommended target architecture
 
-### 1. Explicit macOS GPU-offscreen runtime mode
+### 1. Select an explicit, fail-closed macOS runtime mode
 
-Add a dedicated mode/CLI option, tentatively `--gpu-offscreen` or `--offscreen`, with these rules:
+Add `OS_MacOS_Offscreen`, selected by the preliminary parser in
+`godot_main_macos.mm` for `--gpu-offscreen` and the
+`--display-driver macos-offscreen` pair. It must:
 
-- macOS only;
-- requires rendering method `gl_compatibility` to be absent and rendering driver `metal` to succeed;
-- does not select `OS_MacOS_Headless` or `DisplayServerHeadless`;
-- does not silently fall back to dummy, OpenGL, Vulkan, or a native window;
-- does not call `DisplayServerMacOS::_create_window()` for the main window or subwindows;
-- reports a clear error on unsupported Intel Macs. Current macOS code switches Metal to Vulkan on `__x86_64__` at `platform/macos/display_server_macos.mm:3791-3801`; strict Metal offscreen mode should fail instead.
+- use the `OS_MacOS_Headless::run()` manual-loop pattern without calling
+  `[NSApplication sharedApplication]`;
+- transform the process to a background application so it does not claim a
+  Dock presence, activation, focus, or Spaces state;
+- register only `macos-offscreen` plus the existing final headless sentinel,
+  never the regular `macos` driver;
+- override `OS_MacOS::alert()` with stderr logging, because the base
+  implementation constructs `NSAlert`/`NSPanel` and calls
+  `[NSApplication sharedApplication]`;
+- preserve normal audio unless the user separately disables it;
+- route `OS_MacOS::create_instance()` directly for either offscreen spelling;
+  and
+- reject conflicts with headless/embedded modes, editor/project-manager entry,
+  `gl_compatibility`, non-Metal rendering drivers, and unsupported builds
+  before DisplayServer creation.
 
-The logical display backend still needs enough `DisplayServer` behavior for `Window` and viewport sizing: a `MAIN_WINDOW_ID`, size, content scale, visibility, and deterministic focus/input defaults. Those records must contain no Objective-C window/view/layer pointers.
+Explicit offscreen creation in `Main::setup2()` is fail-closed: it cannot try a
+different registered DisplayServer after factory or Metal initialization
+failure. Current macOS code switches Metal to Vulkan on `__x86_64__` at
+`platform/macos/display_server_macos.mm:3791-3801`; the first strict Metal mode
+must instead return a clear unsupported error.
 
-### 2. Initialize a main RenderingDevice without a present Surface
+### 2. Provide logical display state without native UI
+
+Add `DisplayServerMacOSOffscreen`, preferably deriving from
+`DisplayServerHeadless` to reuse no-op native UI/input methods. It owns a
+`RenderingContextDriverMetal` and the main `RenderingDevice`, and exposes one
+logical `MAIN_WINDOW_ID` whose size is the requested project/CLI resolution.
+Required behavior is:
+
+- `get_name()` returns `macos-offscreen`, and the only rendering driver is
+  `metal`;
+- the logical main screen/window has position `(0, 0)`, scale `1`, a stable
+  nominal DPI, windowed mode, a requested non-zero size, visible semantics,
+  and deterministic focus/input defaults;
+- `window_can_draw()` and `can_any_window_draw()` return true so ordinary
+  project frames and force-redraw requests run;
+- native handles are zero, native menus/dialogs/status items are unavailable,
+  and no subwindow feature is advertised (child windows are embedded);
+- logical resize changes only size/callback state; and
+- destruction releases the `RenderingDevice` before the rendering context.
+
+Its records contain no Objective-C window, view, layer, menu, or delegate
+pointers. Initialization must not call
+`DisplayServerMacOS::_create_window()`, `RenderingContextDriver::window_create()`,
+`RenderingContextDriver::surface_create()`, or native
+`RenderingDevice::screen_create()`.
+
+### 3. Initialize a main RenderingDevice without a present Surface
 
 Refactor `RenderingDevice::initialize()` so main-renderer role is not inferred from `p_main_window != INVALID_WINDOW_ID`. A structured configuration should specify:
 
@@ -288,7 +448,7 @@ For GPU offscreen mode:
 - use the normal configured frame queue, not the local-device one-frame default;
 - create `RendererCompositorRD`/Forward+ normally.
 
-### 3. Add an RD texture-backed offscreen screen/output
+### 4. Add an RD texture-backed offscreen screen/output
 
 Generalize the internal `screen_*` implementation in `servers/rendering/rendering_device.{h,cpp}` from two maps of swapchain IDs/framebuffers into a screen output record with two kinds:
 
@@ -320,7 +480,7 @@ The existing compositor can then continue calling `screen_prepare_for_drawing()`
 
 `RendererCompositorRD` currently obtains HDR luminance values directly from the context driver's window Surface (`renderer_compositor_rd.cpp:54-58` and `255-259`). Move those queries behind RD screen-output getters so native outputs delegate to the Surface and offscreen outputs return their stored metadata. This also prevents division by zero for linear HDR offscreen output.
 
-### 4. Define slot completion and readback precisely
+### 5. Define slot completion and readback precisely
 
 The texture-ring state machine must be:
 
@@ -332,7 +492,7 @@ Use ordinary RD resource tracking and the per-frame fence already waited by `_be
 
 On resize, flush/stall all frames before replacing output textures and framebuffers, then invalidate previously returned transient texture handles. A stable public texture resource may instead proxy the latest completed slot.
 
-### 5. Keep native Metal presentation unchanged
+### 6. Keep native Metal presentation unchanged
 
 Normal window mode should keep `SurfaceLayer`, Metal swapchains, and drawable presentation. The offscreen mode should not enter that code at all. Avoid adding null-layer behavior to `SurfaceLayer`, because that makes violations difficult to detect and leaves drawable-specific assumptions throughout the path.
 
@@ -385,12 +545,71 @@ The final output API should report width, height, RD data format, color space, a
 2. Run a normal project with the explicit offscreen flag and a fixed output size such as 640x360.
 3. Assert throughout process lifetime:
    - `DisplayServerMacOS::_create_window()` was never called;
-   - `NSApp.windows.count == 0`;
+   - no `NSApplication` singleton was constructed; if one exists
+     unexpectedly, its window count is zero;
    - a PID-filtered `CGWindowListCopyWindowInfo` query finds no application window;
    - `RenderingContextDriverMetal::surface_create()` and `SurfaceLayer` construction counts are zero;
+   - native `RenderingDevice::screen_create()` and Metal swapchain creation
+     counts are zero (the texture-backed output has its own explicit creation
+     path);
    - `CAMetalLayer::nextDrawable`, `Surface::present`, `presentDrawable*`, and `Drawable::present*` counters are zero;
    - `RenderingDeviceDriverMetal::command_queue_execute_and_present()` receives no swapchains (preferably is not called).
 4. Assert the normal windowed mode still creates one main window/layer and presents.
+
+### Automated zero-`NSWindow` proof
+
+Use two independent checks. Inspecting `[NSApp windows]` only at process exit
+is insufficient because it misses create/destroy cycles, panels, and paths
+which never intentionally create an application singleton.
+
+1. Add a DEV/test-only guard enabled before OS construction in
+   `godot_main_macos.mm`, for example with
+   `GODOT_TEST_ABORT_ON_NS_WINDOW=1`. Interpose or swizzle the public
+   `NSWindow` designated initializers, including the screen variant, and fail
+   immediately with a distinctive exit code and backtrace. `NSPanel` and
+   `NSAlert` use the same window hierarchy, so this also covers accidental
+   error-dialog paths. Run it only in an unsigned/local integration build
+   where interposition is reliable.
+2. While the child is alive, poll
+   `CGWindowListCopyWindowInfo(kCGWindowListOptionAll, ...)`, filter by its PID,
+   and fail on every WindowServer entry, including hidden, minimized, and
+   off-screen windows. This black-box check covers guard gaps.
+
+Also expose DEV-only counters or trace events for native window construction,
+Metal Surface creation, native `RenderingDevice::screen_create()`, drawable
+acquisition, swapchain enqueue, and present. A valid run has:
+
+```text
+DisplayServer = macos-offscreen
+Metal device name != empty
+NSWindow initializer calls = 0
+WindowServer entries for PID = 0
+Metal native surfaces/screens/swapchains = 0
+drawable acquisitions = 0
+present submissions = 0
+```
+
+### Startup and negative-path matrix
+
+Zero-window behavior is required on failures as well as successful project
+frames:
+
+| Case | Required result |
+| --- | --- |
+| `--gpu-offscreen` ordinary project | `macos-offscreen`, real Metal GPU, no native UI, successful output |
+| `--display-driver macos-offscreen` | Same OS and DisplayServer path as the public shorthand |
+| `--version` with either spelling | Console output and exit without constructing `NSApplication` or a window |
+| Missing/invalid project | Console-only error; the `OS_MacOS::alert()` override prevents `NSAlert`/`NSPanel` |
+| Intentional offscreen factory or Metal failure | Clear nonzero exit with no fallback to regular `macos`, Vulkan, OpenGL, dummy, or headless rendering |
+| Conflicting `--headless`, `--embedded`, editor, or project-manager request | Rejected before DisplayServer creation, with no native UI |
+| Explicit non-Metal driver or `gl_compatibility` | Rejected before fallback |
+| `GODOT_MTL_OFF_SCREEN=1` together with the new mode | Legacy variable neither selects nor weakens the strict mode; all zero-present assertions still hold |
+| Normal windowed Metal control | One main `NSWindow`/layer and ordinary presentation still work |
+| Regular and separate render-thread modes | Identical zero-window/present contract, including macOS-version-specific frame barriers |
+
+The engine cannot prevent a GDExtension from independently calling AppKit.
+Run representative extension cases under the same guard so such external
+window creation is detected and reported separately from engine compliance.
 
 ### Real GPU and RenderingDevice gate
 
@@ -439,6 +658,10 @@ Temporal effects, particle timing, exposure, and random seeds must be fixed befo
 
 | Area | Risk | Mitigation |
 | --- | --- | --- |
+| Early OS selection | Generic parsing occurs after `OS_MacOS_NSApp` can already create `NSApplication`, menus, and activation policy. | Recognize both offscreen spellings in `godot_main_macos.mm` and construct `OS_MacOS_Offscreen` before `Main::setup()`. |
+| DisplayServer fallback | A factory/Metal error can escape into regular `macos` and create a window. | Do not register regular `macos` in the offscreen OS instance and make explicit offscreen selection fail-closed in `Main::setup2()`. |
+| Native error UI | Base `OS_MacOS::alert()` constructs `NSAlert`/`NSPanel`, including on invalid-project and startup failures. | Override it with stderr-only reporting and run all negative paths under the `NSWindow` initializer guard. |
+| Restart/child routing | `OS_MacOS::create_instance()` can use LaunchServices and re-enter normal app startup. | Treat both offscreen spellings like `OS_MacOS::headless_args` and use direct Unix process creation. |
 | Main RD semantics | `is_main_instance`, frame count, reporting, cache, and submit policy are coupled to a present window. | Introduce explicit initialization roles/options before building the output path. |
 | Final blit control | `p_swap_buffers` currently means both "run final blits" and "present". Passing false silently removes required output work. | Keep it true for offscreen output; distinguish native-present work by output kind/present-list contents. |
 | Pending swapchains | Acquiring a swapchain and later using `swap_buffers(false)` can trigger presentation on a subsequent prepare. | Create no Surface or swapchain in offscreen mode. Add zero-present assertions. |
@@ -456,18 +679,80 @@ Temporal effects, particle timing, exposure, and random seeds must be fixed befo
 | Multi-process caches | Pipeline cache is written directly with `FileAccess::WRITE` at `servers/rendering/rendering_device.cpp:8661-8676`; shader cache writes directly at `servers/rendering/renderer_rd/shader_rd.cpp:692-699`. Concurrent processes sharing `user://` can truncate/race. | Use per-process cache paths for tests, or implement locking plus temp-file/atomic replacement before claiming robust shared-cache concurrency. |
 | GPU pressure | Many processes multiply render-target rings, shader resources, and queues. | Bound output queue depth, expose allocation failure, and stress under memory pressure. |
 | Determinism | TAA, temporal upscalers, auto exposure, particles, clocks, and random seeds change results. | Fixed timestep/seeds/warm-up and separate deterministic parity fixtures. |
+| Mode scope | Editor/project manager, XR/additional outputs, OpenGL, HDR emulation, and x86 can trigger unreviewed native paths or fallback. | Fail those combinations before server creation in the first increment; add them only with dedicated tests. |
+| Threading | Regular and separate render-thread paths, including macOS-version-specific barriers, may submit or retire frames differently. | Run the zero-window, zero-swapchain, lifetime, and readback suite in both modes. |
+| External code | A GDExtension can call AppKit independently of the engine. | State this boundary explicitly and use the process-wide DEV window guard to detect it in tests. |
 
 ## Suggested implementation and commit order
 
-Each step should compile and have an independently testable assertion before the next step:
+Each step must compile and meet its listed assertion before it is committed or
+the next step starts.
 
-1. **Instrumentation and negative-path tests**: add counters/assertions for window, layer, drawable, and present calls; add a deterministic compute fixture and a root-viewport readback fixture.
-2. **Explicit runtime mode and logical display state**: parse the macOS-only flag, provide `MAIN_WINDOW_ID`/size semantics, and prove zero `NSWindow` creation before initializing rendering.
-3. **Main RD initialization refactor**: separate main role, optional surface, frame queue depth, and explicit-submit policy; initialize real Metal RD without `window_create()` and pass compute/readback.
-4. **RD texture-backed offscreen output**: add the output record, per-frame texture/framebuffer RIDs, size/format/color metadata, and screen-method branches; assert the present list remains empty.
-5. **Final compositor and readback integration**: route HDR metadata through RD output getters, retain the normal final blit, expose completed output texture/Image, and pass SDR parity tests.
-6. **Forward+ feature fixture**: add shaders, particles, post-processing, resize, and deterministic windowed/offscreen comparison.
-7. **Concurrency and cache hardening**: run multiple processes, fix cache races or isolate caches, and stress texture-ring lifetime.
-8. **Cleanup**: remove or clearly quarantine `GODOT_MTL_OFF_SCREEN`, document the public mode and output contract, then run full normal-window regressions.
+1. **Instrumentation, fixtures, and negative-path harness.** Add the
+   `GODOT_TEST_ABORT_ON_NS_WINDOW`-style guard plus counters for window/layer,
+   Surface/native screen/swapchain, drawable, and present calls. Add a
+   deterministic compute fixture and a root-viewport readback fixture. Prove
+   that the normal windowed control trips/increments the expected probes, so a
+   zero count in later phases is meaningful.
+2. **Startup contract and fail-closed selection.** Touch `main/main.cpp`,
+   `platform/macos/godot_main_macos.mm`, `platform/macos/os_macos.h`,
+   `platform/macos/os_macos.mm`, new
+   `platform/macos/display_server_macos_offscreen.h`,
+   `platform/macos/display_server_macos_offscreen.mm`, and
+   `platform/macos/SCsub`. Add the CLI spellings, `OS_MacOS_Offscreen` manual
+   loop, background policy, console-only alerts, direct child-process routing,
+   restricted driver registration, and strict no-fallback selection. A
+   deliberately failing minimal factory is acceptable here. Run `--version`,
+   invalid project, conflicting options, and intentional factory/Metal failure
+   under both zero-window checks.
+3. **Surface-free main RenderingDevice and compute.** Extend the two offscreen
+   DisplayServer files, `servers/rendering/rendering_device.h`, and
+   `servers/rendering/rendering_device.cpp`;
+   change Metal context files only if a demonstrated null-surface defect
+   requires it. Separate main role, optional Surface, frame queue depth,
+   diagnostics/cache behavior, and explicit-submit policy. Initialize the real
+   Metal device without `window_create()`, then require exact compute output,
+   nonzero logical-device/command-queue handles, and zero Surface/native-screen
+   counters.
+4. **Logical display state and a pre-blit renderer slice.** Touch
+   `main/main.cpp`, `servers/display/display_server.h`, and the offscreen
+   DisplayServer. Supply `MAIN_WINDOW_ID`, deterministic size/scale/DPI,
+   visibility, draw eligibility, null native handles, resize callbacks, and no
+   subwindow/native-UI features. As an intermediate assertion only, render a
+   fixed Forward+ project with `draw(false)` and read the root `ViewportTexture`;
+   save it after `frame_post_draw`. This proves scenes, shaders, particles,
+   post-processing, and readback while Surface/screen/present counts remain
+   zero. It is not the final parity output.
+5. **RD texture-backed offscreen output.** Generalize
+   `servers/rendering/rendering_device.h` and
+   `servers/rendering/rendering_device.cpp` screen/output records, add the
+   per-frame ordinary texture/framebuffer RIDs and size/format/color metadata,
+   and branch the `screen_*` methods by output kind. Assert that
+   `Frame::swap_chains_to_present` stays empty and that no Metal Surface,
+   swapchain, layer, or drawable path is reached across frame reuse and resize.
+6. **Final compositor and readback integration.** Route compositor HDR/luminance
+   queries through RD output getters, keep `p_swap_buffers=true`, retain the
+   normal final blit, and expose the latest completed output texture/Image plus
+   format, color space, and sequence metadata. Pass solid/gradient exact tests
+   and the documented SDR parity tolerances at the pre-present final-framebuffer
+   boundary.
+7. **Full Forward+ and threading fixture.** Add opaque/transparent meshes,
+   custom shaders, fixed-step GPU particles, lights/shadows, environment
+   effects, a 2D overlay, scaling/letterboxing, and deterministic windowed
+   comparison. Run both normal and separate render-thread modes, with Metal
+   barrier mode enabled and disabled where supported.
+8. **Concurrency, cache, and lifetime hardening.** Run four and then eight
+   isolated processes, stress at least 1,000 frames and logical resizes, and
+   check output hashes, slot completion, live resource counts, focus/Spaces,
+   and WindowServer absence. Isolate caches for the test first, then add locking
+   and temp-file/atomic replacement if shared `user://` cache robustness is a
+   product requirement.
+9. **Cleanup and regression.** Remove or clearly quarantine
+   `GODOT_MTL_OFF_SCREEN`, document the public mode and both readback contracts,
+   run the full startup negative matrix, and repeat normal macOS window/layer/
+   present regressions before expanding first-version scope.
 
-This order deliberately proves the independent Metal/RD and renderer assumptions before introducing the final-output abstraction, and keeps native presentation changes out of the critical path.
+This order proves the startup invariant before GPU initialization, then proves
+independent Metal/RD and renderer assumptions before introducing the final
+output abstraction. It keeps native presentation unchanged and makes every
+architectural seam independently testable.

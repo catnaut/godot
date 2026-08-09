@@ -13,6 +13,8 @@ packaging macOS export templates.
 
 ## Documentation
 
+- [GPU offscreen mode design](GPU_OFFSCREEN_MODE_DESIGN.md)
+  - Proposed windowless Metal startup, rendering, and verification boundaries.
 - [Compiling for macOS](https://docs.godotengine.org/en/latest/engine_details/development/compiling/compiling_for_macos.html)
   - Instructions on building this platform port from source.
 - [Exporting for macOS](https://docs.godotengine.org/en/latest/tutorials/export/exporting_for_macos.html)
