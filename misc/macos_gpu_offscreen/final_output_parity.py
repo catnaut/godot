@@ -33,8 +33,8 @@ EXPECTED_SDR_METADATA: dict[str, Any] = {
     "hdr_enabled": False,
     "hdr_reference_luminance_nits": 200.0,
     "hdr_linear_luminance_scale": 200.0,
-    "hdr_max_luminance_nits": 1000.0,
-    "hdr_max_linear_output_value": 5.0,
+    "hdr_max_luminance_nits": 200.0,
+    "hdr_max_linear_output_value": 1.0,
     "pre_rotation_degrees": 0,
 }
 

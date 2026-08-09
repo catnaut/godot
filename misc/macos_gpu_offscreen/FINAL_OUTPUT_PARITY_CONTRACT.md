@@ -29,11 +29,12 @@ Each completed frame record contains:
 - the capture stage `after_final_blit_before_present`.
 
 The SDR v1 tuple is BGRA8 UNORM, nonlinear Rec.709/sRGB, and top-to-bottom
-stored rows. The v1 hook strips its 256-byte-aligned staging pitch and writes a
-tight raw row pitch, while the normalizer itself honors a declared raw pitch
-and removes padding one row at a time. It changes BGRA to tight RGBA8 by
-swapping red and blue only. It does not flip rows or apply another transfer
-function.
+stored rows. Its reference luminance, linear luminance scale, and maximum
+luminance are all 200 nits, so the maximum linear output value is 1.0. The v1
+hook strips its 256-byte-aligned staging pitch and writes a tight raw row pitch,
+while the normalizer itself honors a declared raw pitch and removes padding one
+row at a time. It changes BGRA to tight RGBA8 by swapping red and blue only. It
+does not flip rows or apply another transfer function.
 
 ## Frame matching
 

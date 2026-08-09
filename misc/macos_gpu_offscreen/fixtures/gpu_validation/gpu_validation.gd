@@ -925,8 +925,8 @@ func _final_output_parity_metadata() -> Dictionary:
 		"hdr_enabled": false,
 		"hdr_reference_luminance_nits": 200.0,
 		"hdr_linear_luminance_scale": 200.0,
-		"hdr_max_luminance_nits": 1000.0,
-		"hdr_max_linear_output_value": 5.0,
+		"hdr_max_luminance_nits": 200.0,
+		"hdr_max_linear_output_value": 1.0,
 		"pre_rotation_degrees": 0,
 	}
 
