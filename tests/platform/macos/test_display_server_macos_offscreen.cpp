@@ -65,15 +65,19 @@ TEST_CASE("[DisplayServer][macOS] Offscreen exposes only Metal") {
 #endif
 }
 
-TEST_CASE("[DisplayServer][macOS] Offscreen registers with a fixed name") {
+TEST_CASE("[DisplayServer][macOS] Offscreen registers only when its GPU backend is available") {
 	const int initial_count = DisplayServer::get_create_function_count();
 	REQUIRE(initial_count >= 1);
 
 	DisplayServerMacOSOffscreen::register_offscreen_driver();
 
+#if defined(RD_ENABLED) && defined(METAL_ENABLED)
 	REQUIRE(DisplayServer::get_create_function_count() == initial_count + 1);
 	CHECK(String(DisplayServer::get_create_function_name(initial_count - 1)) == "macos-offscreen");
 	CHECK(String(DisplayServer::get_create_function_name(initial_count)) == "headless");
+#else
+	CHECK(DisplayServer::get_create_function_count() == initial_count);
+#endif
 }
 
 TEST_CASE("[DisplayServer][macOS] Offscreen factory rejects incompatible requests before initialization") {
@@ -100,6 +104,16 @@ TEST_CASE("[DisplayServer][macOS] Offscreen factory rejects incompatible request
 
 	CHECK(display_server == nullptr);
 	CHECK(error == ERR_INVALID_PARAMETER);
+
+#if !defined(RD_ENABLED) || !defined(METAL_ENABLED)
+	error = OK;
+	ERR_PRINT_OFF;
+	display_server = DisplayServerMacOSOffscreen::create_func("metal", DisplayServerEnums::WINDOW_MODE_WINDOWED, DisplayServerEnums::VSYNC_DISABLED, 0, nullptr, Size2i(640, 360), DisplayServerEnums::SCREEN_PRIMARY, DisplayServerEnums::CONTEXT_ENGINE, 0, error);
+	ERR_PRINT_ON;
+
+	CHECK(display_server == nullptr);
+	CHECK(error == ERR_UNAVAILABLE);
+#endif
 }
 
 } // namespace TestDisplayServerMacOSOffscreen

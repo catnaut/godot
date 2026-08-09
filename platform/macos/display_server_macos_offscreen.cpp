@@ -155,7 +155,9 @@ Vector<String> DisplayServerMacOSOffscreen::get_rendering_drivers_func() {
 }
 
 void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+#if defined(RD_ENABLED) && defined(METAL_ENABLED)
 	register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+#endif
 }
 
 Point2i DisplayServerMacOSOffscreen::screen_get_position(int p_screen) const {
@@ -179,11 +181,15 @@ Ref<Image> DisplayServerMacOSOffscreen::screen_get_image(int p_screen) const {
 		return Ref<Image>();
 	}
 
+#if !defined(RD_ENABLED) || !defined(METAL_ENABLED)
+	return Ref<Image>();
+#else
 	RenderingServer *rendering_server = RenderingServer::get_singleton();
 	if (rendering_server == nullptr) {
 		return Ref<Image>();
 	}
 	return rendering_server->screen_get_output_image(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 }
 
 Vector<DisplayServerEnums::WindowID> DisplayServerMacOSOffscreen::get_window_list() const {
