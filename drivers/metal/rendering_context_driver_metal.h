@@ -38,12 +38,21 @@
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+#include <memory>
+#include <utility>
+class MetalPrePresentCapture;
+#endif
+
 namespace MTL3 {
 class MDCommandBuffer;
 }
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingContextDriverMetal : public RenderingContextDriver {
 	bool capture_available = false;
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	std::shared_ptr<MetalPrePresentCapture> pre_present_capture;
+#endif
 
 protected:
 	MTL::Device *metal_device = nullptr;
@@ -88,6 +97,9 @@ public:
 	class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) Surface {
 	protected:
 		MTL::Device *device;
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		std::shared_ptr<MetalPrePresentCapture> pre_present_capture;
+#endif
 
 	public:
 		uint32_t width = 0;
@@ -105,8 +117,15 @@ public:
 		bool needs_resize = false;
 		bool hdr_output = false;
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		Surface(MTL::Device *p_device, std::shared_ptr<MetalPrePresentCapture> p_pre_present_capture = {}) :
+				device(p_device), pre_present_capture(std::move(p_pre_present_capture)) {
+		}
+#else
 		Surface(MTL::Device *p_device) :
-				device(p_device) {}
+				device(p_device) {
+		}
+#endif
 		virtual ~Surface() = default;
 
 		MTL::PixelFormat get_pixel_format() const { return pixel_format; }
@@ -124,6 +143,10 @@ public:
 		virtual RDD::FramebufferID acquire_next_frame_buffer() = 0;
 		virtual void present(MTL3::MDCommandBuffer *p_cmd_buffer) = 0;
 		virtual MTL::Drawable *next_drawable() = 0;
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		void capture_pre_present(MTL3::MDCommandBuffer *p_cmd_buffer, MTL::Drawable *p_drawable);
+		bool is_pre_present_capture_enabled() const { return pre_present_capture != nullptr; }
+#endif
 		API_AVAILABLE(macos(26.0), ios(26.0))
 		virtual MTL::ResidencySet *get_residency_set() const = 0;
 		void set_max_fps(int p_max_fps) { present_minimum_duration = p_max_fps ? 1.0 / p_max_fps : 0.0; }

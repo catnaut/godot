@@ -502,6 +502,13 @@ public:
 		return commandBuffer.get();
 	}
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	// DEV-only normal-window validation seam. The source is the acquired
+	// CAMetalDrawable texture and the copy is encoded after the final render
+	// pass on this same command buffer.
+	bool encode_pre_present_copy(MTL::Texture *p_source, MTL::Buffer *p_destination, uint64_t p_destination_bytes_per_row, uint64_t p_height);
+#endif
+
 	void begin() override;
 	void commit() override;
 	void end() override;

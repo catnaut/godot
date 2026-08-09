@@ -32,9 +32,12 @@
 
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
-#include "drivers/metal/metal_runtime_diagnostics.h"
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+#include "drivers/metal/metal_pre_present_capture.h"
+#endif
 #include "drivers/metal/metal3_objects.h"
 #include "drivers/metal/metal_objects_shared.h"
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/rendering_device_driver_metal3.h"
 
 #include <objc/message.h>
@@ -87,6 +90,11 @@ RenderingContextDriverMetal::RenderingContextDriverMetal() {
 }
 
 RenderingContextDriverMetal::~RenderingContextDriverMetal() {
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	if (pre_present_capture) {
+		pre_present_capture->shutdown();
+	}
+#endif
 }
 
 Error RenderingContextDriverMetal::initialize() {
@@ -108,6 +116,10 @@ Error RenderingContextDriverMetal::initialize() {
 	MetalDeviceProperties props(metal_device);
 	int version = (int)props.features.highestFamily - (int)MTL::GPUFamilyApple1 + 1;
 	device.name = vformat("%s (Apple%d)", metal_device->name()->utf8String(), version);
+
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	pre_present_capture = MetalPrePresentCapture::create_from_environment(metal_device);
+#endif
 
 	diagnostic_scope.mark_succeeded();
 	return OK;
@@ -134,6 +146,22 @@ void RenderingContextDriverMetal::driver_free(RenderingDeviceDriver *p_driver) {
 	memdelete(p_driver);
 }
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+void RenderingContextDriverMetal::Surface::capture_pre_present(MTL3::MDCommandBuffer *p_cmd_buffer, MTL::Drawable *p_drawable) {
+	if (!pre_present_capture || p_drawable == nullptr) {
+		return;
+	}
+
+	CA::MetalDrawable *metal_drawable = static_cast<CA::MetalDrawable *>(p_drawable);
+	MetalPrePresentCapture::SurfaceMetadata metadata;
+	metadata.hdr_enabled = hdr_output;
+	metadata.hdr_reference_luminance = hdr_reference_luminance;
+	metadata.hdr_linear_luminance_scale = hdr_linear_luminance_scale;
+	metadata.hdr_max_luminance = hdr_max_luminance;
+	pre_present_capture->capture(p_cmd_buffer, metal_drawable->texture(), metadata);
+}
+#endif
+
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceLayer : public RenderingContextDriverMetal::Surface {
 	CA::MetalLayer *layer = nullptr;
 	LocalVector<MDFrameBuffer> frame_buffers;
@@ -142,19 +170,37 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceLayer : public Re
 	uint32_t front = 0;
 	uint32_t count = 0;
 
-public:
-	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device) :
-			Surface(p_device), layer(p_layer) {
+	void initialize_layer(MTL::Device *p_device) {
 		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_LAYER_CREATE_CALLS);
-		if (p_layer != nullptr) {
+		if (layer != nullptr) {
 			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_BACKED_SURFACE_CREATE_CALLS);
 		}
 		layer->setAllowsNextDrawableTimeout(true);
 		layer->setFramebufferOnly(true);
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		if (pre_present_capture) {
+			layer->setFramebufferOnly(false);
+		}
+#endif
 		layer->setOpaque(!OS::get_singleton()->is_layered_allowed());
 		layer->setPixelFormat(get_pixel_format());
 		layer->setDevice(p_device);
 	}
+
+public:
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device, std::shared_ptr<MetalPrePresentCapture> p_pre_present_capture) :
+			Surface(p_device, std::move(p_pre_present_capture)),
+			layer(p_layer) {
+		initialize_layer(p_device);
+	}
+#else
+	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device) :
+			Surface(p_device),
+			layer(p_layer) {
+		initialize_layer(p_device);
+	}
+#endif
 
 	~SurfaceLayer() override {
 		layer = nullptr;
@@ -256,6 +302,9 @@ public:
 		count--;
 		front = (front + 1) % frame_buffers.size();
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		capture_pre_present(p_cmd_buffer, drawable);
+#endif
 		track_drawable_present_request(drawable);
 		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_API_CALLS);
 		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_COMMAND_BUFFER_PRESENT_DRAWABLE_CALLS);
@@ -465,7 +514,11 @@ RenderingContextDriver::SurfaceID RenderingContextDriverMetal::surface_create(co
 	if (String v = OS::get_singleton()->get_environment("GODOT_MTL_OFF_SCREEN"); v == U"1") {
 		surface = memnew(SurfaceOffscreen(wpd->layer, metal_device));
 	} else {
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		surface = memnew(SurfaceLayer(wpd->layer, metal_device, pre_present_capture));
+#else
 		surface = memnew(SurfaceLayer(wpd->layer, metal_device));
+#endif
 	}
 
 	return SurfaceID(surface);

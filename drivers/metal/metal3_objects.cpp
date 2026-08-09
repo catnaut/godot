@@ -138,6 +138,43 @@ MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
 	return commandBuffer.get();
 }
 
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+bool MDCommandBuffer::encode_pre_present_copy(MTL::Texture *p_source, MTL::Buffer *p_destination, uint64_t p_destination_bytes_per_row, uint64_t p_height) {
+	ERR_FAIL_NULL_V(p_source, false);
+	ERR_FAIL_NULL_V(p_destination, false);
+	ERR_FAIL_COND_V(!state_begin, false);
+	ERR_FAIL_COND_V(p_destination_bytes_per_row == 0 || p_height == 0, false);
+
+	// Close the compositor's final encoder, then append the readback to the
+	// exact same command buffer. Presentation remains scheduled by the caller.
+	end();
+	MTL::CommandBuffer *metal_command_buffer = command_buffer();
+	ERR_FAIL_NULL_V(metal_command_buffer, false);
+
+	if (use_barriers) {
+		// The ordinary drawable lives in CAMetalLayer's residency set. The
+		// capture buffer is temporary, so add it to this command buffer's set and
+		// remove it only after GPU completion.
+		_frame_state.rs->addAllocation(p_destination);
+		_frame_state.rs->commit();
+		NS::SharedPtr<MTL::ResidencySet> residency_set = _frame_state.rs;
+		NS::SharedPtr<MTL::Buffer> retained_destination = NS::RetainPtr(p_destination);
+		metal_command_buffer->addCompletedHandler([residency_set, retained_destination](MTL::CommandBuffer *) {
+			residency_set->removeAllocation(retained_destination.get());
+			residency_set->commit();
+		});
+	}
+
+	MTL::BlitCommandEncoder *blit_encoder = metal_command_buffer->blitCommandEncoder();
+	ERR_FAIL_NULL_V(blit_encoder, false);
+	blit_encoder->setLabel(MTLSTR("CAMetalDrawable pre-present capture"));
+	blit_encoder->copyFromTexture(p_source, 0, 0, MTL::Origin(0, 0, 0), MTL::Size(p_source->width(), p_source->height(), 1),
+			p_destination, 0, p_destination_bytes_per_row, p_destination_bytes_per_row * p_height);
+	blit_encoder->endEncoding();
+	return true;
+}
+#endif
+
 void MDCommandBuffer::_encode_barrier(MTL::CommandEncoder *p_enc) {
 	DEV_ASSERT(p_enc);
 

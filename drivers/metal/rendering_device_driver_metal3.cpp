@@ -247,10 +247,19 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 		DisplayServerEnums::VSyncMode vsync_mode;
 		double duration;
 	};
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+	struct CaptureRequest {
+		RenderingContextDriverMetal::Surface *surface = nullptr;
+		NS::SharedPtr<MTL::Drawable> drawable;
+	};
+#endif
 
 	if (p_swap_chains.size() > 0) {
 		Vector<DrawRequest> drawables;
 		drawables.reserve(p_swap_chains.size());
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		Vector<CaptureRequest> captures;
+#endif
 
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
@@ -268,6 +277,14 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 						.vsync_mode = metal_surface->vsync_mode,
 						.duration = metal_surface->present_minimum_duration,
 				});
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+				if (metal_surface->is_pre_present_capture_enabled()) {
+					captures.push_back(CaptureRequest{
+							.surface = metal_surface,
+							.drawable = NS::RetainPtr(drawable),
+					});
+				}
+#endif
 			}
 		}
 
@@ -286,6 +303,13 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 				}
 			}
 		});
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
+		// Keep the existing completion-present handler first. Capture I/O is
+		// registered afterwards so it cannot delay the barrier path's present.
+		for (const CaptureRequest &capture : captures) {
+			capture.surface->capture_pre_present(cmd_buffer, capture.drawable.get());
+		}
+#endif
 	}
 
 	cmd_buffer->commit();
