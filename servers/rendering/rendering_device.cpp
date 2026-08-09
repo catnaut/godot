@@ -5374,6 +5374,20 @@ BitField<RenderingDevice::TextureUsageBits> RenderingDevice::_screen_get_offscre
 	return TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 }
 
+uint32_t RenderingDevice::_screen_remove_swap_chain_from_present_list(LocalVector<RDD::SwapChainID> &r_present_list, RDD::SwapChainID p_swap_chain) {
+	uint32_t removed = 0;
+	uint32_t index = 0;
+	while (index < r_present_list.size()) {
+		if (r_present_list[index] == p_swap_chain) {
+			r_present_list.remove_at(index);
+			removed++;
+		} else {
+			index++;
+		}
+	}
+	return removed;
+}
+
 Error RenderingDevice::_screen_allocate_offscreen_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer) {
 	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size must be positive.");
 
@@ -5502,6 +5516,9 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	ERR_FAIL_COND_V_MSG(output_it == screen_outputs.end(), ERR_CANT_CREATE, "A screen output was not created for the screen.");
 
 	if (output_it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+#ifdef DEV_ENABLED
+		const uint32_t native_present_count = frames[frame].swap_chains_to_present.size();
+#endif
 		// The texture is a normal tracked RD resource. Metal queue ordering and
 		// the resource tracker serialize successive frame writes, so no native
 		// acquisition or presentation bookkeeping is required.
@@ -5515,6 +5532,7 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 		if (!already_written) {
 			frames[frame].offscreen_screens_written.push_back(p_screen);
 		}
+		DEV_ASSERT(frames[frame].swap_chains_to_present.size() == native_present_count);
 		return OK;
 	}
 
@@ -5718,7 +5736,13 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 	_flush_and_stall_for_all_frames();
 
 	if (it->value.type == ScreenOutput::Type::NATIVE_PRESENT) {
-		driver->swap_chain_free(it->value.swap_chain);
+		const RDD::SwapChainID swap_chain = it->value.swap_chain;
+		// swap_buffers(false) submits work without consuming the presentation
+		// list. Remove every stale reference before releasing the native object.
+		for (Frame &pending_frame : frames) {
+			_screen_remove_swap_chain_from_present_list(pending_frame.swap_chains_to_present, swap_chain);
+		}
+		driver->swap_chain_free(swap_chain);
 	} else {
 		_screen_release_offscreen_resources(it->value.framebuffer, it->value.texture);
 	}

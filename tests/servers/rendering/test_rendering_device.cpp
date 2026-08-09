@@ -48,6 +48,10 @@ struct TestRenderingDeviceScreenAccess {
 	static BitField<RenderingDevice::TextureUsageBits> usage() {
 		return RenderingDevice::_screen_get_offscreen_texture_usage();
 	}
+
+	static uint32_t remove_swap_chain_from_present_list(LocalVector<RenderingDeviceDriver::SwapChainID> &r_present_list, RenderingDeviceDriver::SwapChainID p_swap_chain) {
+		return RenderingDevice::_screen_remove_swap_chain_from_present_list(r_present_list, p_swap_chain);
+	}
 };
 
 namespace TestRenderingDevice {
@@ -83,6 +87,19 @@ TEST_CASE("[RenderingDevice] Texture-backed screen uses the native SDR output co
 	CHECK(usage.has_flag(RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT));
 	CHECK_FALSE(usage.has_flag(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT));
 	CHECK_FALSE(usage.has_flag(RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT));
+}
+
+TEST_CASE("[RenderingDevice] Freeing a screen removes every pending presentation") {
+	const RenderingDeviceDriver::SwapChainID released(11);
+	const RenderingDeviceDriver::SwapChainID retained_a(22);
+	const RenderingDeviceDriver::SwapChainID retained_b(33);
+	LocalVector<RenderingDeviceDriver::SwapChainID> pending = { released, retained_a, released, retained_b, released };
+
+	CHECK(TestRenderingDeviceScreenAccess::remove_swap_chain_from_present_list(pending, released) == 3);
+	REQUIRE(pending.size() == 2);
+	CHECK(pending[0] == retained_a);
+	CHECK(pending[1] == retained_b);
+	CHECK(TestRenderingDeviceScreenAccess::remove_swap_chain_from_present_list(pending, released) == 0);
 }
 
 } // namespace TestRenderingDevice
