@@ -1,10 +1,30 @@
 # macOS GPU Offscreen Mode: startup, Metal, and RenderingDevice design
 
-Status: staged implementation. The explicit startup/OS contract is implemented
-independently from the DisplayServer and RenderingDevice output packages so
-each boundary can be compiled and validated before GPU rendering is enabled.
+Status: **implemented**. The complete startup, surface-less Metal
+`RenderingDevice`, texture-backed screen, final compositor, readback,
+pre-present reference, and concurrency validation path is present at
+`df1e533724e6d31516e78c87c7f40a0af17b9cfc`.
 
-Audited revision: Godot `4.7.1-stable` (`a13da4f`).
+This document is retained as the architecture and staged-implementation
+record. Its source audit, line references, alternatives, imperative wording,
+and implementation plan describe the pre-change Godot `4.7.1-stable` revision
+`a13da4f`; they are not statements that the current mode is unavailable. Use
+[`GPU_OFFSCREEN_MODE.md`](GPU_OFFSCREEN_MODE.md) for current build and usage
+instructions. `ERR_UNAVAILABLE` now denotes an unsupported build/context or a
+real capability failure, not a placeholder for an unfinished rendering seam.
+
+The completed implementation kept the fail-closed startup invariant: a mode
+error terminates without falling back to the regular `macos` DisplayServer.
+"Fail-closed" therefore describes safety behavior, not the implementation
+status.
+
+The validated v1 scope is Apple Silicon macOS, Metal, Forward+, SDR, ordinary
+project execution, and one logical main output. Editor/project-manager/tool
+modes, non-Metal drivers, non-Forward+ methods, dedicated-server projects, and
+native embedding are rejected explicitly. HDR, XR/additional outputs, Intel,
+async readback, and public output generation/format metadata remain outside the
+validated scope; this record's original proposal that every such combination
+must have an early rejection is not a claim about current coverage.
 
 ## Goal and invariants
 
@@ -20,12 +40,9 @@ The public spelling is `--gpu-offscreen`; the internal `DisplayServer` name is
 startup path. A project setting cannot select the mode because the macOS OS
 implementation is chosen before project settings are loaded.
 
-The first validation scope is arm64 macOS, Metal, ordinary project execution,
-Forward+, and SDR output. Editor/project-manager entry, OpenGL, XR, additional
-outputs, and HDR display emulation must fail clearly before a regular display
-driver can be tried. Intel macOS is not yet validated, but selection must be
-capability-based: it may fail only when Metal or RenderingDevice initialization
-is actually unavailable, never solely because of an architecture macro.
+The original first validation target was arm64 macOS, Metal, ordinary project
+execution, Forward+, and SDR output. The implemented v1 restrictions and the
+remaining unvalidated combinations are summarized above and in the user guide.
 
 The implementation must preserve these invariants:
 
@@ -45,11 +62,11 @@ The implementation must preserve these invariants:
 
 Metal device and `RenderingDevice` initialization already work without a display surface. Compute is also surface-independent. Forward+ renders every viewport into an ordinary render target before the compositor performs the final screen blit. The only hard coupling is the current representation of the main `RenderingDevice` and final output as a presentable screen.
 
-The recommended seam is therefore **an offscreen screen/output implemented inside `RenderingDevice` with ordinary RD textures and framebuffers, not a Metal `Surface` or swapchain**. A logical macOS display backend can keep `MAIN_WINDOW_ID` and its size semantics while never calling `RenderingContextDriver::window_create()`. The renderer can still call `draw_viewports(true)` and execute the existing final blit into the offscreen framebuffer. Because no swapchain is acquired or added to `Frame::swap_chains_to_present`, normal command buffers are submitted but `command_queue_execute_and_present()` and all drawable APIs are unreachable.
+The recommended seam is therefore **an offscreen screen/output implemented inside `RenderingDevice` with ordinary RD textures and framebuffers, not a Metal `Surface` or swapchain**. A logical macOS display backend can keep `MAIN_WINDOW_ID` and its size semantics while never calling `RenderingContextDriver::window_create()`. The renderer can still call `draw_viewports(true)` and execute the existing final blit into the offscreen framebuffer. Because no swapchain is acquired or added to `Frame::swap_chains_to_present`, normal command buffers are submitted without drawable acquisition or presentation. The integrated driver may use its execute-and-present entry point as a generic submit with an empty swapchain list; the relevant invariant is zero swapchain-bearing calls, not that the function is unreachable.
 
 This is a smaller and safer long-term seam than repairing the current Metal `SurfaceOffscreen`: it provides normal RID lifetime and hazard tracking, makes readback straightforward, preserves the final compositor shader, and leaves native Metal window presentation unchanged.
 
-## Current macOS startup and server selection
+## Pre-change macOS startup and server-selection audit
 
 ### Process and OS selection happen before `Main::setup()`
 
@@ -141,7 +158,7 @@ has no Surface/swapchain and contributes nothing to
 `can_any_window_present()` result that passes false and accidentally removes
 required final-output work.
 
-## Current Metal and display path
+## Pre-change native Metal display path and reusable device path
 
 ### Device creation does not depend on a window
 
@@ -170,7 +187,10 @@ Relevant source:
 - `drivers/metal/rendering_device_driver_metal3.cpp:94`, `MTL3::RenderingDeviceDriverMetal::_create_device()`, creates the real `MTLCommandQueue` at line 98.
 - `drivers/metal/rendering_device_driver_metal.cpp:2428`, `get_resource_native_handle()`, exposes nonzero native handles for `DRIVER_RESOURCE_LOGICAL_DEVICE` and `DRIVER_RESOURCE_COMMAND_QUEUE` at lines 2430-2441. These are useful validation probes.
 
-There should be an explicit null check immediately after `MTL::CreateSystemDefaultDevice()` in the implementation. The current code dereferences it at line 68 without checking.
+The audited revision needed an explicit null check immediately after
+`MTL::CreateSystemDefaultDevice()`. The integrated implementation now uses
+`ERR_FAIL_NULL_V_MSG(..., ERR_CANT_CREATE, ...)` before dereferencing the
+device.
 
 ### Native window and Surface creation
 
@@ -374,9 +394,15 @@ Reading only the viewport texture is useful, but it is not always byte-equivalen
 | Metal `GODOT_MTL_OFF_SCREEN` | Yes | Yes | Sometimes | **No** | Do not use; it still creates/uses/presents a drawable |
 | `--disable-render-loop` | Driver-dependent | Stops automatic scene rendering | No | No guarantee | Not reusable: it disables the render loop rather than removing native presentation |
 
-There is no existing generic RD main-output abstraction that is both screen-less and retains the final compositor blit. That is the missing seam.
+At the audited pre-change revision, there was no generic RD main-output
+abstraction that was both screen-less and retained the final compositor blit.
+The integrated `ScreenOutput::TEXTURE_OFFSCREEN` path supplies that seam.
 
-## Recommended target architecture
+## Implemented architecture and original design rationale
+
+The architecture recommended below was implemented. The subsections preserve
+their original proposal wording so design decisions remain reviewable; the
+current names and user-facing behavior are summarized in the usage guide.
 
 ### 1. Select an explicit, fail-closed macOS runtime mode
 
@@ -541,7 +567,18 @@ Two outputs should be documented separately:
 
 The final output API should report width, height, RD data format, color space, and frame sequence number. For SDR, raw bytes are BGRA if the target matches `B8G8R8A8_UNORM`; an Image/save helper must normalize channel order explicitly. It must also state whether alpha is meaningful. Display ICC/ColorSync processing performed after the Metal layer is outside this contract and must not be included in parity comparisons.
 
-## Validation plan and measurable gates
+The integrated v1 script API is narrower than that proposal: it returns a
+synchronous RGBA8 `Image` and does not expose a raw RID, generation, frame
+sequence, format, or color-space object. The engine retains the fixed SDR
+metadata internally, and validation artifacts declare the expected contract.
+
+## Original validation plan and current coverage
+
+The core real-GPU, compute, final readback, resize, drawable-reference,
+zero-window/present, and four/eight-process gates are implemented. Long-duration
+1,000-frame/resource-count testing, the full render-thread/barrier matrix,
+local-RD compute control, HDR, and async/ring readback remain extended coverage
+rather than validated v1 claims.
 
 ### Build and boot probes
 
@@ -642,23 +679,28 @@ Use a deterministic scene containing:
 
 After fixed warm-up and simulation frame counts, read both the root viewport texture and final offscreen output and save them. Validate format, dimensions, and nonempty/non-clear content.
 
-For parity, capture the normal windowed Metal result at the same **pre-present final framebuffer boundary**, not with a macOS screenshot after ColorSync. A test hook can mirror the normal final blit into the same kind of RD texture. Initial gates on the same GPU should be:
+For parity, capture the normal windowed Metal result at the same **pre-present final framebuffer boundary**, not with a macOS screenshot after ColorSync. The integrated opt-in test hook copies the real `CAMetalDrawable` after final blit and before present. The SDR runner reports exact equality and, for the required cross-mode comparison, defaults to:
 
 - exact hashes for clear/solid/gradient and compute fixtures;
-- for a non-temporal deterministic scene, maximum SDR channel error no greater than 1/255, mean error no greater than 0.1/255, and SSIM at least 0.9999;
-- separately report HDR float error and avoid quantizing it to SDR for comparison.
+- per-channel tolerance 3, maximum mean absolute error 0.25, and at least a
+  0.999 within-tolerance pixel ratio; and
+- no HDR comparison in v1. A future HDR gate must compare linear float values
+  rather than quantizing them to SDR.
 
 Temporal effects, particle timing, exposure, and random seeds must be fixed before interpreting image differences.
 
 ### Lifetime, resize, and concurrency gates
 
-- Run at least 1,000 frames without slot exhaustion, validation errors, or increasing live texture count.
-- Resize the logical output between fixed sizes only after the expected stall; verify the first completed frame at each size.
-- Run 4 and then 8 independent offscreen processes for several hundred frames. Every process must report the correct GPU, produce its expected hash, create zero windows/layers/drawables, and record zero present calls.
-- Verify no process activates the app, steals focus, changes Spaces, or introduces display/vsync coupling.
-- Use unique output filenames and observe GPU-memory pressure/failure reporting under concurrent load.
+- The integrated fixture resizes 320x240 -> 257x193 -> 320x240 after the
+  expected synchronization and verifies the restored hash.
+- The integrated stress runner exercises shared/isolated-cache campaigns with
+  4 and 8 independent processes. Each reports the correct GPU and hash, zero
+  windows/layers/drawables/presents, prohibited activation policy, no focus
+  theft, and complete cleanup.
+- A 1,000-frame live-resource-count soak and explicit GPU-memory-pressure
+  campaign remain extended gates.
 
-## Risks and required mitigations
+## Original risk register and current disposition
 
 | Area | Risk | Mitigation |
 | --- | --- | --- |
@@ -669,8 +711,8 @@ Temporal effects, particle timing, exposure, and random seeds must be fixed befo
 | Main RD semantics | `is_main_instance`, frame count, reporting, cache, and submit policy are coupled to a present window. | Introduce explicit initialization roles/options before building the output path. |
 | Final blit control | `p_swap_buffers` currently means both "run final blits" and "present". Passing false silently removes required output work. | Keep it true for offscreen output; distinguish native-present work by output kind/present-list contents. |
 | Pending swapchains | Acquiring a swapchain and later using `swap_buffers(false)` can trigger presentation on a subsequent prepare. | Create no Surface or swapchain in offscreen mode. Add zero-present assertions. |
-| GPU lifetime | Reusing a slot after scheduling but before completion can corrupt frames/readback. | Ordinary RID tracking plus frame fences/completion; never use `addScheduledHandler` as retirement. |
-| Async readback | The "latest" slot may still be in flight; a resize may invalidate it. | Expose submitted/completed sequence IDs and retain slots through callback completion. |
+| GPU lifetime | Replacing an output while queued work references it can corrupt frames/readback. | The implemented single texture/framebuffer pair uses ordinary RID tracking and flushes/stalls before resize/free. |
+| Async readback | A future nonblocking API would need slot completion and resize lifetime semantics. | V1 exposes only synchronous full-image readback; sequence/ring semantics remain out of scope. |
 | Resize | Textures/framebuffers can be destroyed while referenced by queued command buffers. | Flush/stall before reallocation and invalidate or proxy returned handles. |
 | Root viewport | `VIEWPORT_UPDATE_WHEN_VISIBLE` can skip a detached root viewport, and sizes <=1 are culled. | Retain logical `MAIN_WINDOW_ID`, visible attachment, and deterministic dimensions >1. |
 | SDR parity | Root RT is RGBA linear/scene-oriented while native output is BGRA nonlinear; final dither changes bytes. | Retain the existing final blit into a BGRA nonlinear offscreen target. |
@@ -678,19 +720,20 @@ Temporal effects, particle timing, exposure, and random seeds must be fixed befo
 | Alpha | Native layer opacity and framebuffer alpha semantics may differ from a readable texture. | Define opaque versus transparent output explicitly and test alpha. |
 | Display color management | ICC/ColorSync is outside the GPU texture and cannot be reproduced without a display. | Define parity at the pre-present Metal framebuffer boundary. |
 | Metal barrier mode | Layer residency sets are assumed by swapchain creation. | RD texture output avoids layer residency entirely; test both barrier modes. |
-| Intel Macs | Current windowed code silently falls back from Metal to Vulkan, while strict offscreen mode is not yet validated on Intel hardware. | Never select Vulkan or reject by architecture macro; attempt the dedicated Metal path and report a clear capability error if initialization fails. |
-| Device failure | `CreateSystemDefaultDevice()` is currently unchecked. | Add a null check and an actionable initialization error. |
-| Multi-process caches | Pipeline cache is written directly with `FileAccess::WRITE` at `servers/rendering/rendering_device.cpp:8661-8676`; shader cache writes directly at `servers/rendering/renderer_rd/shader_rd.cpp:692-699`. Concurrent processes sharing `user://` can truncate/race. | Use per-process cache paths for tests, or implement locking plus temp-file/atomic replacement before claiming robust shared-cache concurrency. |
-| GPU pressure | Many processes multiply render-target rings, shader resources, and queues. | Bound output queue depth, expose allocation failure, and stress under memory pressure. |
+| Intel Macs | The strict mode is not validated on Intel, and this tree enables Metal only for arm64. | Keep Intel outside v1 until a supported Metal build and full validation matrix exist. |
+| Device failure | `CreateSystemDefaultDevice()` can return null. | Implemented: fail with `ERR_CANT_CREATE` and an actionable error before dereference. |
+| Multi-process caches | Concurrent processes sharing `user://` could truncate or race cache publication. | Implemented for shader caches with idempotent directories and atomic publication; persistent Metal pipeline caching remains disabled. |
+| GPU pressure | Many processes multiply output textures, shader resources, and queues. | The stress runner covers 4/8 workers; explicit memory-pressure limits remain extended coverage. |
 | Determinism | TAA, temporal upscalers, auto exposure, particles, clocks, and random seeds change results. | Fixed timestep/seeds/warm-up and separate deterministic parity fixtures. |
-| Mode scope | Editor/project manager, XR/additional outputs, OpenGL, and HDR emulation can trigger unreviewed native paths or fallback; Intel hardware remains unvalidated. | Fail unsupported feature combinations before server creation; keep architecture selection capability-based and add Intel coverage separately. |
+| Mode scope | Editor/project manager, XR/additional outputs, OpenGL, HDR, and Intel can reach unvalidated behavior. | V1 explicitly rejects editor/tool, native-parent, non-Metal, non-Forward+, and dedicated-server paths; document XR/HDR/additional outputs/Intel as unsupported scope. |
 | Threading | Regular and separate render-thread paths, including macOS-version-specific barriers, may submit or retire frames differently. | Run the zero-window, zero-swapchain, lifetime, and readback suite in both modes. |
 | External code | A GDExtension can call AppKit independently of the engine. | State this boundary explicitly and use the process-wide DEV window guard to detect it in tests. |
 
-## Suggested implementation and commit order
+## Completed implementation sequence
 
-Each step must compile and meet its listed assertion before it is committed or
-the next step starts.
+The work followed the staged sequence below, with each boundary compiled and
+validated before the next was integrated. The numbered items retain the
+original plan wording and now serve as a record of the gates used.
 
 1. **Instrumentation, fixtures, and negative-path harness.** Add the
    `GODOT_TEST_ABORT_ON_NS_WINDOW`-style guard plus counters for window/layer,

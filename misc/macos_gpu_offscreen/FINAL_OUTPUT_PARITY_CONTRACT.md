@@ -1,5 +1,8 @@
 # CAMetalDrawable/offscreen final-output parity contract
 
+Status: implemented by the integrated drawable-capture and parity runner at
+`df1e533`.
+
 This contract applies only to the opt-in final-output parity run. It does not
 change the normal windowed Metal path when capture is disabled. The window
 reference is the `CAMetalDrawable` texture after Godot's final compositor blit
@@ -13,9 +16,9 @@ reference. They may remain separately labeled diagnostics.
 ## Window capture manifest
 
 The capture hook writes one bounded manifest after all requested asynchronous
-copies have completed. The runner and hook must agree on the manifest schema
-and opt-in mechanism before integration. Every manifest identifies its source
-as `cametal_drawable_pre_present` and its API as `CAMetalDrawable`.
+copies have completed. The integrated runner and hook share the same manifest
+schema and opt-in mechanism. Every manifest identifies its source as
+`cametal_drawable_pre_present` and its API as `CAMetalDrawable`.
 
 Each completed frame record contains:
 
@@ -52,8 +55,8 @@ There are two permitted strategies, in priority order:
 The hook bounds the number of captured frames and reports that bound. A
 truncated, incomplete, empty, over-bound, unordered, or duplicate frame set is
 an error. If startup and settled content both form stable runs, the capture
-must provide an explicit target sequence (or a future unambiguous fixture
-epoch); the runner must not guess.
+must provide an explicit target sequence (or an unambiguous fixture epoch in
+the manifest); the runner must not guess.
 
 ## Comparison order
 

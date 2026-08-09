@@ -1,5 +1,10 @@
 # macOS GPU offscreen validation tools
 
+For build, launch, GDScript final-output readback, resize, supported scope, and
+troubleshooting, start with the implemented-mode
+[user guide](../../platform/macos/GPU_OFFSCREEN_MODE.md). This directory
+contains the deeper validation and historical evidence used by that guide.
+
 The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
 pre-final root-viewport diagnostic, offscreen logical-screen final-output
 readback, and comparison runner are documented in

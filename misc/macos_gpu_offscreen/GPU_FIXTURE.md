@@ -1,5 +1,9 @@
 # macOS Metal/Forward+ GPU validation fixture
 
+Status: passing against the integrated implementation at `df1e533` on the
+audited Apple Silicon host. Hashes remain same-build/same-GPU evidence rather
+than portable golden values.
+
 `fixtures/gpu_validation` is an ordinary Godot project used by both the normal
 macOS window path and strict `--gpu-offscreen`. It is deliberately independent
 of engine implementation code. The project exits by itself, reports one
@@ -78,15 +82,16 @@ captured parity image and are also checked independently through
 `capture_rect()`. The fixture waits for completed render frames and captures
 only after the particle state is frozen.
 
-On the audited Apple M5/c8e75ad build, two separate normal-window processes
-produced byte-identical PNG and RGBA8 output. Exact hashes are a same-machine,
-same-build determinism check; they are not golden hashes for other GPU models
-or engine revisions. The offscreen logical-screen capture must match its
-repeat capture exactly. Across repeated offscreen processes, the runner also
-requires exact final RGBA8 output. Repeated selected drawable references are
-also exact. Configurable per-channel/aggregate tolerances apply to the required
-drawable/offscreen final comparison and the separately labeled auxiliary
-pre-final-blit comparison.
+As an early pre-final positive control, two separate normal-window processes
+on the audited Apple M5/c8e75ad build produced byte-identical PNG and RGBA8
+output. That historical result did not validate the later final-output seam.
+Exact hashes are same-machine, same-build checks; they are not golden hashes
+for other GPU models or engine revisions. The offscreen logical-screen capture
+must match its repeat capture exactly. Across repeated offscreen processes,
+the runner also requires exact final RGBA8 output. Repeated selected drawable
+references are also exact. Configurable per-channel/aggregate tolerances apply
+to the required drawable/offscreen final comparison and the separately labeled
+auxiliary pre-final-blit comparison.
 
 With `--validate-resize`, offscreen additionally checks a same-size 320x240
 no-op followed by 320x240 -> 257x193 -> 320x240. Each real resize must emit a
@@ -97,13 +102,14 @@ the result states that explicitly rather than inventing one.
 
 ## Runner
 
-Run a normal-window determinism control twice:
+Run the opt-in normal-window final-drawable determinism control twice:
 
 ```sh
 python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
   --godot /path/to/godot.macos.editor.dev.arm64 \
   --mode window \
   --repeat 2 \
+  --capture-window-reference \
   --output-dir /private/tmp/godot-gpu-window
 ```
 
@@ -137,6 +143,7 @@ python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
   --channel-tolerance 3 \
   --max-mean-absolute-error 0.25 \
   --min-within-tolerance-pixel-ratio 0.999 \
+  --output-dir /private/tmp/godot-gpu \
   --json-output /private/tmp/godot-gpu/result.json
 ```
 
@@ -164,14 +171,18 @@ Runner outcomes are intentionally distinct:
 | --- | ---: | --- |
 | `pass` | 0 | Every requested run and required final-output check passed. |
 | `fail` | 1 | The process, fixture, artifact, determinism, or parity check failed. |
-| `not_ready` | 2 | Strict offscreen failed at the known fail-closed integration seam before the fixture could start. This is never reported as a pass. |
-| `final_output_not_ready` | 2 | Metal, Forward+, compute, and the pre-final-blit capture ran, but `macos-offscreen` returned an empty logical-screen final image. This is never reported as a pass. |
+| `not_ready` | 2 | The tested binary lacks or cannot initialize the strict offscreen startup/rendering path. This is never reported as a pass. |
+| `final_output_not_ready` | 2 | Metal, Forward+, compute, and the pre-final-blit capture ran, but the tested binary returned no logical-screen final image. This is never reported as a pass. |
 
-The runner recognizes only the narrow, known startup diagnostic family as
-`not_ready`. Once the project starts, an empty offscreen final image must be
-reported by the fixture as `final_output_not_ready` with process exit 2.
-Crashes, unknown startup failures, malformed artifacts, or inconsistent
-status/exit pairs remain `fail`.
+These two readiness results are retained to classify older, partial,
+unsupported, or deliberately fault-injected binaries without ever reporting a
+false pass. They are not the status of the integrated implementation at
+`df1e533`: a supported ordinary project is expected to return `pass`. The
+runner recognizes only the narrow startup diagnostic family as `not_ready`.
+Once a tested project starts, an empty offscreen final image is reported as
+`final_output_not_ready` with process exit 2. Crashes, unknown startup
+failures, malformed artifacts, or inconsistent status/exit pairs remain
+`fail`.
 
 For each image comparison the JSON includes PNG and RGBA8 SHA-256 values,
 exact-file and exact-pixel booleans, differing channel/pixel counts, exact and
@@ -185,6 +196,9 @@ required cross-mode comparison is labeled with
 format, component width/type, channel order, orientation, color space, HDR
 state, luminance metadata, and pre-rotation before reading pixels. PNG is not a
 parity input. Pre-final-blit comparisons remain labeled `auxiliary`.
+`DisplayServer.screen_get_image()` itself returns only an RGBA8 `Image`; the
+offscreen format/color/luminance fields in fixture results are explicit
+contract values, not metadata reported by that script call.
 
 ## Artifacts
 
@@ -251,6 +265,6 @@ same PID in both the all-window and on-screen WindowServer queries.
 - The main-device `buffer_get_data()` intentionally blocks and flushes GPU work.
   That cost is acceptable in a validation fixture and proves completed GPU
   execution before the project reports PASS.
-- The current fixture targets SDR, one root viewport, arm64 macOS, Metal, and
-  Forward+. HDR, additional outputs, editor/project-manager mode, Intel macOS,
-  and cross-GPU golden images are outside this fixture's first validation scope.
+- The validated v1 fixture scope is SDR, one root viewport, arm64 macOS, Metal,
+  and Forward+. HDR, additional outputs, editor/project-manager mode, Intel
+  macOS, and cross-GPU golden images remain outside that scope.

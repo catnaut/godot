@@ -1,13 +1,20 @@
 # Final-output readback and parity contract
 
-This note defines the minimum readback seam and the validation contract for the
-texture-backed macOS GPU-offscreen screen. It audits the tree at
-`2e7549a3fea561df306dc185f8a9ccd24c4a6b21`. It does not define the texture-screen
-implementation itself and does not change a renderer path.
+Status: **implemented** at `df1e533724e6d31516e78c87c7f40a0af17b9cfc`.
+Use the current
+[GPU Offscreen Mode guide](../../platform/macos/GPU_OFFSCREEN_MODE.md) for
+build and script-facing instructions.
 
-## Finding
+This note is retained as the readback/parity design audit. It defines the
+minimum seam that was reviewed against the pre-output tree at
+`2e7549a3fea561df306dc185f8a9ccd24c4a6b21`; future-tense recommendations below
+are historical rationale unless explicitly identified as an extension beyond
+the first-version SDR contract.
 
-The current GPU fixture does not capture final screen output. Its
+## Historical finding (resolved)
+
+At the audited revision, the GPU fixture did not capture final screen output.
+Its
 `_save_root_viewport()` function calls
 `get_viewport().get_texture().get_image()`. That image contains the rendered
 root viewport, including the fixture's canvas `SCREEN_TEXTURE` effect, but it
@@ -16,10 +23,11 @@ It therefore omits the compositor's final blit shader, destination rectangle,
 pre-rotation, screen format quantization, screen color-space conversion, final
 debanding, and the native target's channel layout.
 
-This image remains useful as a pre-blit diagnostic. It must not be used as the
-window/offscreen parity artifact once texture-backed screen output exists.
+The integrated fixture now captures the logical screen after the final blit
+through `DisplayServer.screen_get_image()`. The root image remains a separately
+labeled pre-blit diagnostic and is not accepted as final-output parity.
 
-## Recommended API boundary
+## Implemented API boundary and original rationale
 
 ### Texture ownership
 
@@ -51,8 +59,19 @@ Do not expose the screen texture RID to GDScript. Its ownership belongs to the
 screen implementation; exposing it would make resize invalidation, shutdown,
 and in-flight frame lifetime part of a new public API.
 
-A narrow, unbound C++ operation is sufficient. Exact names are not important,
-but the data contract should be equivalent to:
+The original audit proposed a structured, unbound C++ readback record. The
+integrated implementation chose a narrower result: internal
+`RenderingDevice::screen_get_output_image()` validates a completed
+texture-backed screen, synchronously reads its texture, normalizes BGRA to
+RGBA8, and returns an `Image`. RenderingServer marshals this call to its render
+thread, and `DisplayServerMacOSOffscreen::screen_get_image()` exposes the
+existing script API. No texture RID or new script method is published.
+`screen_get_image_rect()` was not added in the first version; callers crop the
+returned `Image` when needed.
+
+The more explicit record below remains a possible extension if native-format,
+generation, or color-space metadata later needs a public C++ carrier; it is not
+the current API:
 
 ```cpp
 struct ScreenReadback {
@@ -137,20 +156,20 @@ normal-window reference:
   and other compositor state.
 
 The strict reference is the current `CAMetalDrawable` texture after the final
-compositor render pass and before presentation. Implement this only as an
-opt-in DEV/integration capture hook:
+compositor render pass and before presentation. The integrated opt-in
+DEV/integration capture hook follows these rules:
 
-1. For a capture-enabled normal window only, configure the layer with
-   `framebufferOnly = false`. Leave the production/default path unchanged.
+1. For a capture-enabled normal window only, the layer uses
+   `framebufferOnly = false`; the production/default path remains unchanged.
 2. After the final render encoder has ended and before the command buffer is
-   committed/presented, encode a Metal blit from the acquired drawable texture
-   to a CPU-readable staging buffer.
-3. Cover both Metal submission paths: the ordinary `Surface::present()` path
-   and the barrier path that obtains a drawable with `next_drawable()`.
-4. Complete the artifact only after the command buffer completion signal.
-   Strip row padding into a tightly packed raw file.
-5. Present normally. The capture hook must not replace, hide, or minimize the
-   positive-control window.
+   committed/presented, it encodes a Metal blit from the acquired drawable
+   texture to a CPU-readable staging buffer.
+3. It covers both Metal submission paths: the ordinary `Surface::present()`
+   path and the barrier path that obtains a drawable with `next_drawable()`.
+4. It completes the artifact only after command-buffer completion and strips
+   row padding into a tightly packed raw file.
+5. Presentation continues normally; capture does not replace, hide, or
+   minimize the positive-control window.
 
 Each raw reference needs a sidecar with at least:
 
@@ -172,13 +191,19 @@ therefore swap B/R only and must not apply sRGB encoding a second time.
 For HDR, compare float values in the linear output space with an explicit
 absolute/relative tolerance. Do not compare an HDR capture to an SDR PNG.
 
-If a drawable capture hook is deferred, an opt-in compositor mirror is an
-acceptable intermediate test: replay the final blit into an RD texture using
-the exact screen format, color space, size, push constants, and shader variant.
-Such an artifact must be labeled `final_blit_mirror`, not `drawable`, because it
-does not test the drawable attachment or its channel layout.
+An opt-in compositor mirror was considered as an intermediate alternative but
+was not selected as the authoritative reference. Any future mirror artifact
+must remain labeled `final_blit_mirror`, not `drawable`, because it does not
+test the drawable attachment or its channel layout.
 
 ## Machine-verifiable tests
+
+The following C++ list is the original comprehensive test plan, not a claim
+that every item is in the v1 automated matrix. Current coverage includes
+configuration/initialization invariants and pending-present cleanup in C++,
+plus real-GPU final readback/resize in the project fixture. In-flight teardown,
+public generation metadata, and the full separate-render-thread lifetime
+matrix remain extended coverage.
 
 ### C++ screen-output tests
 
@@ -212,28 +237,27 @@ At least one readback test must run with a separate RenderingServer thread. A
 main-thread-only test does not cover the required synchronous command-queue
 bridge.
 
-### Project fixture
+### Project fixture (implemented)
 
-The current project should be extended minimally after the readback seam is
-implemented:
+The integrated project and runner now:
 
-- keep `viewport_pre_blit.png`/`.rgba8` only as an informational diagnostic;
-- save `final_screen.raw` in its native format and
-  `final_screen.rgba8`/`.png` in canonical RGBA8 for SDR;
-- set `capture_source` to `logical_texture_final_blit` for offscreen and to
-  `cametal_drawable_pre_present` for the required normal reference; an
-  explicitly labeled `final_blit_mirror` remains diagnostic-only;
-- include format, color space, channel order, dimensions, generation/frame,
-  and luminance metadata in the result object;
-- add asymmetric red, blue, top, and bottom calibration markers so channel
-  swaps and vertical flips cannot hide behind aggregate error metrics; and
-- bump the fixture result schema. The runner should reject old/root-viewport
-  artifacts as a parity source rather than silently comparing them.
+- keep `viewport_pre_final_blit.png`/`.rgba8` only as an informational
+  diagnostic;
+- save `final_screen.rgba8`/`.png` in canonical RGBA8 for SDR;
+- label offscreen final output as
+  `display_server_logical_screen_final_output` and the normal reference as
+  `cametal_drawable_pre_present`;
+- record format, color-space, dimensions, hashes, stage, and calibration
+  metadata, while stating explicitly that screen generation is not exposed by
+  the script API;
+- use asymmetric red/blue corner markers to detect channel swaps and
+  orientation errors; and
+- reject root-viewport artifacts as final-output parity inputs.
 
-Capture after `frame_post_draw`. A resize case should capture `320x240`, set the
-logical window to `257x193`, wait for the resize callback and two completed
-draws, capture `257x193`, then resize back and capture again. Each artifact must
-have a matching byte count and metadata generation.
+Capture occurs after `frame_post_draw`. The resize case captures `320x240`,
+checks a same-size no-op, resizes to `257x193`, waits for the callback and two
+completed draws, then restores `320x240` and verifies the original hash. Each
+artifact has the matching byte count and dimensions.
 
 The integrated runner's exact bounded-manifest and candidate-independent frame
 selection rules are specified in

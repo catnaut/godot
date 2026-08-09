@@ -1,5 +1,8 @@
 # macOS Metal baseline
 
+Status: historical pre-implementation evidence. For the implemented mode, see
+the [macOS GPU Offscreen Mode guide](../../platform/macos/GPU_OFFSCREEN_MODE.md).
+
 This records the pre-change baseline for the native GPU offscreen work. The
 baseline was captured on 2026-08-10 from Godot `4.7.1-stable` at commit
 `a13da4feb8d8aefc283c3763d33a2f170a18d541`.

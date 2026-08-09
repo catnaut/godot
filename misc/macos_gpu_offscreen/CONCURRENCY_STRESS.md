@@ -1,5 +1,8 @@
 # macOS GPU offscreen concurrency stress test
 
+Status: implemented and integrated at `06adeca`, with the final documented
+baseline at `df1e533`.
+
 `run_concurrency_stress.py` launches real Metal/Forward+ Godot projects in
 parallel and treats window creation, presentation, cache damage, divergent
 output, and incomplete cleanup as test failures. It does not use headless mode,
@@ -97,12 +100,12 @@ zero-byte or leftover `.tmp` files, requires a nonempty shader cache, reuses it
 in warm rounds, and requires identical manifests across shared and isolated
 copies.
 
-At the current baseline, Metal's
+At revision `df1e533`, Metal's
 `RenderingDeviceDriverMetal::pipeline_cache_create()` returns `false` while
 native pipeline caching is disabled. Godot still creates the historical
 `user://vulkan` directory, but no persistent pipeline cache file is expected.
 The JSON records `disabled_in_current_metal_backend` instead of treating this
-as success or cache-race evidence. Once Metal pipeline caching is implemented,
+as success or cache-race evidence. If Metal pipeline caching is enabled later,
 `--require-pipeline-cache` turns file emission into a mandatory gate.
 
 User cache roots are created under:
