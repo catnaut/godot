@@ -1,0 +1,35 @@
+; Engine configuration file.
+; Deterministic Forward+ / Metal validation fixture for macOS GPU offscreen mode.
+
+config_version=5
+
+[application]
+
+config/name="macOS GPU Offscreen Validation"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=320
+window/size/viewport_height=240
+window/size/window_width_override=320
+window/size/window_height_override=240
+window/stretch/mode="canvas_items"
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.mobile="forward_plus"
+rendering_device/driver="metal"
+anti_aliasing/quality/msaa_2d=0
+anti_aliasing/quality/msaa_3d=0
+anti_aliasing/quality/screen_space_aa=0
+anti_aliasing/quality/use_debanding=false
+anti_aliasing/quality/use_taa=false
+scaling_3d/mode="bilinear"
+scaling_3d/scale=1.0
+occlusion_culling/use_occlusion_culling=false
+
+[audio]
+
+driver/enable_input=false

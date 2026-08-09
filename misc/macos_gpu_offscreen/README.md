@@ -1,4 +1,11 @@
-# macOS native-window probes
+# macOS GPU offscreen validation tools
+
+The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
+root-viewport readback, and window/offscreen comparison runner are documented
+in [GPU_FIXTURE.md](GPU_FIXTURE.md). The tools below provide the independent
+native-window probes used alongside that GPU fixture.
+
+## Native-window probes
 
 These development-only tools provide two independent checks for the strict
 macOS GPU offscreen invariant: the target process must not initialize an

@@ -1,0 +1,559 @@
+extends Node
+
+const WIDTH := 320
+const HEIGHT := 240
+const RESULT_PREFIX := "GPU_FIXTURE_RESULT="
+const DEFAULT_OUTPUT_DIR := "user://gpu_validation"
+const COMPUTE_LOCAL_SIZE := 8
+const COMPUTE_SOURCE := """
+#version 450
+
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) restrict readonly buffer InputBuffer {
+	int values[];
+} input_buffer;
+
+layout(set = 0, binding = 1, std430) restrict writeonly buffer OutputBuffer {
+	int values[];
+} output_buffer;
+
+void main() {
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= 16) {
+		return;
+	}
+	int value = input_buffer.values[index];
+	output_buffer.values[index] = value * 3 + int(index * index) - 7;
+}
+"""
+
+var _output_dir := ""
+var _requested_mode := "unspecified"
+var _particles: GPUParticles2D
+
+
+func _ready() -> void:
+	_parse_user_arguments()
+	_build_scene()
+	call_deferred("_run_validation")
+
+
+func _parse_user_arguments() -> void:
+	var arguments := OS.get_cmdline_user_args()
+	var index := 0
+	while index < arguments.size():
+		match arguments[index]:
+			"--fixture-output-dir":
+				if index + 1 < arguments.size():
+					_output_dir = arguments[index + 1]
+					index += 1
+			"--fixture-mode":
+				if index + 1 < arguments.size():
+					_requested_mode = arguments[index + 1]
+					index += 1
+		index += 1
+	if _output_dir.is_empty():
+		_output_dir = ProjectSettings.globalize_path(DEFAULT_OUTPUT_DIR)
+	else:
+		_output_dir = ProjectSettings.globalize_path(_output_dir)
+
+
+func _build_scene() -> void:
+	var world := Node3D.new()
+	world.name = "Deterministic3D"
+	add_child(world)
+
+	var environment_resource := Environment.new()
+	environment_resource.background_mode = Environment.BG_COLOR
+	environment_resource.background_color = Color(0.012, 0.022, 0.055, 1.0)
+	environment_resource.background_energy_multiplier = 1.0
+	environment_resource.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment_resource.ambient_light_color = Color(0.18, 0.23, 0.35, 1.0)
+	environment_resource.ambient_light_energy = 0.85
+	environment_resource.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	environment_resource.tonemap_exposure = 1.0
+	environment_resource.tonemap_white = 2.0
+	var world_environment := WorldEnvironment.new()
+	world_environment.environment = environment_resource
+	world.add_child(world_environment)
+
+	var camera := Camera3D.new()
+	camera.position = Vector3(0.0, 2.15, 6.6)
+	camera.fov = 46.0
+	camera.look_at_from_position(camera.position, Vector3(0.0, 0.15, 0.0), Vector3.UP)
+	world.add_child(camera)
+
+	var key_light := DirectionalLight3D.new()
+	key_light.rotation_degrees = Vector3(-48.0, -32.0, 0.0)
+	key_light.light_color = Color(1.0, 0.86, 0.72, 1.0)
+	key_light.light_energy = 2.1
+	key_light.shadow_enabled = false
+	world.add_child(key_light)
+
+	var fill_light := OmniLight3D.new()
+	fill_light.position = Vector3(2.2, 1.8, 2.0)
+	fill_light.omni_range = 7.0
+	fill_light.light_color = Color(0.25, 0.48, 1.0, 1.0)
+	fill_light.light_energy = 3.0
+	fill_light.shadow_enabled = false
+	world.add_child(fill_light)
+
+	var ground := MeshInstance3D.new()
+	var ground_mesh := PlaneMesh.new()
+	ground_mesh.size = Vector2(8.0, 6.0)
+	ground.mesh = ground_mesh
+	ground.position = Vector3(0.0, -1.0, -0.45)
+	var ground_material := StandardMaterial3D.new()
+	ground_material.albedo_color = Color(0.045, 0.065, 0.095, 1.0)
+	ground_material.metallic = 0.15
+	ground_material.roughness = 0.62
+	ground.material_override = ground_material
+	world.add_child(ground)
+
+	var shader_box := MeshInstance3D.new()
+	var box_mesh := BoxMesh.new()
+	box_mesh.size = Vector3(2.25, 1.45, 1.2)
+	shader_box.mesh = box_mesh
+	shader_box.position = Vector3(-1.05, -0.2, 0.0)
+	shader_box.rotation_degrees = Vector3(-7.0, 22.0, 2.0)
+	var spatial_shader := Shader.new()
+	spatial_shader.code = """
+shader_type spatial;
+render_mode diffuse_burley, specular_schlick_ggx;
+
+void fragment() {
+	float stripe = step(0.48, fract(UV.x * 7.0 + UV.y * 3.0));
+	vec3 low = vec3(0.58, 0.025, 0.018);
+	vec3 high = vec3(1.0, 0.19, 0.055);
+	ALBEDO = mix(low, high, stripe * 0.42);
+	METALLIC = 0.18;
+	ROUGHNESS = 0.31;
+	EMISSION = vec3(0.055, 0.004, 0.001) * (1.0 - stripe);
+}
+"""
+	var shader_material := ShaderMaterial.new()
+	shader_material.shader = spatial_shader
+	shader_box.material_override = shader_material
+	world.add_child(shader_box)
+
+	var sphere := MeshInstance3D.new()
+	var sphere_mesh := SphereMesh.new()
+	sphere_mesh.radius = 0.82
+	sphere_mesh.height = 1.64
+	sphere.mesh = sphere_mesh
+	sphere.position = Vector3(1.25, -0.15, -0.25)
+	var sphere_material := StandardMaterial3D.new()
+	sphere_material.albedo_color = Color(0.035, 0.34, 0.78, 1.0)
+	sphere_material.metallic = 0.65
+	sphere_material.roughness = 0.22
+	sphere.material_override = sphere_material
+	world.add_child(sphere)
+
+	_build_canvas_features()
+
+
+func _build_canvas_features() -> void:
+	var overlay_layer := CanvasLayer.new()
+	overlay_layer.layer = 5
+	add_child(overlay_layer)
+
+	var shader_band := ColorRect.new()
+	shader_band.position = Vector2(18.0, 187.0)
+	shader_band.size = Vector2(284.0, 31.0)
+	shader_band.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var band_shader := Shader.new()
+	band_shader.code = """
+shader_type canvas_item;
+render_mode unshaded;
+
+void fragment() {
+	float cells = step(0.5, fract(UV.x * 18.0));
+	float edge = smoothstep(0.0, 0.2, UV.y) * smoothstep(0.0, 0.2, 1.0 - UV.y);
+	vec3 a = vec3(0.015, 0.42, 0.58);
+	vec3 b = vec3(0.62, 0.16, 0.72);
+	COLOR = vec4(mix(a, b, cells) * edge, 0.88);
+}
+"""
+	var band_material := ShaderMaterial.new()
+	band_material.shader = band_shader
+	shader_band.material = band_material
+	overlay_layer.add_child(shader_band)
+
+	_particles = GPUParticles2D.new()
+	_particles.name = "DeterministicGPUParticles"
+	_particles.position = Vector2(160.0, 52.0)
+	_particles.amount = 8
+	_particles.lifetime = 8.0
+	_particles.one_shot = false
+	_particles.emitting = false
+	_particles.fixed_fps = 30
+	_particles.fract_delta = false
+	_particles.interpolate = false
+	_particles.local_coords = true
+	_particles.use_fixed_seed = true
+	_particles.seed = 0x13579BDF
+	_particles.speed_scale = 0.0
+	_particles.visibility_rect = Rect2(0.0, 0.0, WIDTH, HEIGHT)
+	var particle_image := Image.create(13, 13, false, Image.FORMAT_RGBA8)
+	particle_image.fill(Color(0.0, 0.0, 0.0, 0.0))
+	for y in range(13):
+		for x in range(13):
+			var offset := Vector2(float(x - 6), float(y - 6))
+			if offset.length_squared() <= 34.0:
+				particle_image.set_pixel(x, y, Color(0.95, 0.84, 0.14, 1.0))
+	_particles.texture = ImageTexture.create_from_image(particle_image)
+	var particle_material := ParticleProcessMaterial.new()
+	particle_material.gravity = Vector3.ZERO
+	particle_material.initial_velocity_min = 0.0
+	particle_material.initial_velocity_max = 0.0
+	particle_material.scale_min = 1.0
+	particle_material.scale_max = 1.0
+	particle_material.color = Color(1.0, 1.0, 1.0, 1.0)
+	particle_material.particle_flag_disable_z = true
+	_particles.process_material = particle_material
+	overlay_layer.add_child(_particles)
+
+	var post_layer := CanvasLayer.new()
+	post_layer.layer = 100
+	add_child(post_layer)
+	var post_process := ColorRect.new()
+	post_process.position = Vector2.ZERO
+	post_process.size = Vector2(WIDTH, HEIGHT)
+	post_process.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var post_shader := Shader.new()
+	post_shader.code = """
+shader_type canvas_item;
+render_mode unshaded;
+
+uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_nearest;
+
+void fragment() {
+	vec4 source = textureLod(screen_texture, SCREEN_UV, 0.0);
+	vec2 centered = SCREEN_UV * 2.0 - 1.0;
+	float vignette = 1.0 - 0.105 * dot(centered, centered);
+	vec3 graded = source.rgb * vignette;
+	graded = graded * vec3(1.025, 0.995, 1.035) + vec3(0.003, 0.002, 0.006);
+	COLOR = vec4(graded, 1.0);
+}
+"""
+	var post_material := ShaderMaterial.new()
+	post_material.shader = post_shader
+	post_process.material = post_material
+	post_layer.add_child(post_process)
+
+
+func _emit_deterministic_particles() -> void:
+	var flags := (
+		GPUParticles2D.EMIT_FLAG_POSITION
+		| GPUParticles2D.EMIT_FLAG_ROTATION_SCALE
+		| GPUParticles2D.EMIT_FLAG_VELOCITY
+		| GPUParticles2D.EMIT_FLAG_COLOR
+	)
+	var positions := [
+		Vector2(43.0, 43.0), Vector2(73.0, 61.0),
+		Vector2(247.0, 48.0), Vector2(276.0, 74.0),
+		Vector2(46.0, 149.0), Vector2(278.0, 145.0),
+	]
+	for index in positions.size():
+		var transform := Transform2D(float(index) * 0.17, positions[index])
+		_particles.emit_particle(transform, Vector2.ZERO, Color.WHITE, Color(0.0, 0.0, 0.0, 0.0), flags)
+	_particles.request_particles_process(1.0 / 30.0, 0.0)
+
+
+func _run_validation() -> void:
+	var failures: Array[String] = []
+	var directory_error := DirAccess.make_dir_recursive_absolute(_output_dir)
+	if directory_error != OK:
+		failures.append("unable to create output directory: %s (%d)" % [_output_dir, directory_error])
+
+	var renderer := _collect_renderer_information()
+	if renderer.rendering_method != "forward_plus":
+		failures.append("expected Forward+, got %s" % renderer.rendering_method)
+	if renderer.rendering_driver != "metal":
+		failures.append("expected Metal, got %s" % renderer.rendering_driver)
+	if not renderer.rendering_device_present:
+		failures.append("main RenderingDevice is unavailable")
+	if renderer.rendering_device_present and renderer.logical_device_handle == 0:
+		failures.append("main RenderingDevice returned a zero logical-device handle")
+	if renderer.rendering_device_present and renderer.command_queue_handle == 0:
+		failures.append("main RenderingDevice returned a zero command-queue handle")
+
+	var compute := _run_compute_validation()
+	if not compute.passed:
+		failures.append("compute validation failed: %s" % compute.failure)
+
+	_emit_deterministic_particles()
+	for _frame in range(8):
+		await RenderingServer.frame_post_draw
+
+	var particle_rect := _particles.capture_rect()
+	var particle_functional := particle_rect.size.x > 0.0 and particle_rect.size.y > 0.0
+	if not particle_functional:
+		failures.append("GPU particles did not report a non-empty capture rectangle")
+
+	await RenderingServer.frame_post_draw
+	var image_result := _save_root_viewport()
+	if not image_result.passed:
+		failures.append("viewport validation failed: %s" % image_result.failure)
+
+	var result := {
+		"schema_version": 1,
+		"event": "gpu_fixture_result",
+		"passed": failures.is_empty(),
+		"status": "pass" if failures.is_empty() else "fail",
+		"requested_mode": _requested_mode,
+		"output_dir": _output_dir,
+		"failures": failures,
+		"renderer": renderer,
+		"compute": compute,
+		"features": {
+			"deterministic_3d_scene": true,
+			"spatial_shader": true,
+			"canvas_shader": true,
+			"screen_texture_postprocess": true,
+			"gpu_particles": {
+				"functional": particle_functional,
+				"fixed_seed": _particles.use_fixed_seed,
+				"seed": _particles.seed,
+				"fixed_fps": _particles.fixed_fps,
+				"time_frozen": _particles.speed_scale == 0.0,
+				"capture_rect": _rect_to_array(particle_rect),
+			},
+		},
+		"image": image_result,
+	}
+	_write_result(result)
+	get_tree().quit(0 if failures.is_empty() else 1)
+
+
+func _collect_renderer_information() -> Dictionary:
+	var rd := RenderingServer.get_rendering_device()
+	var result := {
+		"display_server": DisplayServer.get_name(),
+		"rendering_method": RenderingServer.get_current_rendering_method(),
+		"rendering_driver": RenderingServer.get_current_rendering_driver_name(),
+		"adapter_vendor": RenderingServer.get_video_adapter_vendor(),
+		"adapter_name": RenderingServer.get_video_adapter_name(),
+		"adapter_api_version": RenderingServer.get_video_adapter_api_version(),
+		"rendering_device_present": rd != null,
+		"rd_vendor": "",
+		"rd_device": "",
+		"logical_device_handle": 0,
+		"command_queue_handle": 0,
+	}
+	if rd != null:
+		result.rd_vendor = rd.get_device_vendor_name()
+		result.rd_device = rd.get_device_name()
+		result.logical_device_handle = rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_LOGICAL_DEVICE, RID(), 0)
+		result.command_queue_handle = rd.get_driver_resource(RenderingDevice.DRIVER_RESOURCE_COMMAND_QUEUE, RID(), 0)
+	return result
+
+
+func _run_compute_validation() -> Dictionary:
+	var compute_input := _make_compute_input()
+	var result := {
+		"passed": false,
+		"failure": "",
+		"uses_main_rendering_device": true,
+		"element_count": compute_input.size(),
+		"local_size": COMPUTE_LOCAL_SIZE,
+		"dispatch_groups": 0,
+		"barrier_inserted": false,
+		"input": _packed_int32_to_array(compute_input),
+		"expected": [],
+		"actual": [],
+	}
+	var expected := PackedInt32Array()
+	for index in compute_input.size():
+		expected.append(compute_input[index] * 3 + index * index - 7)
+	result.expected = _packed_int32_to_array(expected)
+
+	var rd := RenderingServer.get_rendering_device()
+	if rd == null:
+		result.failure = "RenderingServer.get_rendering_device() returned null"
+		return result
+
+	var shader_source := RDShaderSource.new()
+	shader_source.source_compute = COMPUTE_SOURCE
+	var spirv := rd.shader_compile_spirv_from_source(shader_source, false)
+	if spirv == null:
+		result.failure = "compute shader compiler returned null"
+		return result
+	if not spirv.compile_error_compute.is_empty():
+		result.failure = "shader compile error: %s" % spirv.compile_error_compute
+		return result
+
+	var shader := rd.shader_create_from_spirv(spirv, "macos_gpu_offscreen_fixture_compute")
+	if not shader.is_valid():
+		result.failure = "unable to create compute shader"
+		return result
+	var input_bytes := compute_input.to_byte_array()
+	var output_bytes := PackedByteArray()
+	output_bytes.resize(input_bytes.size())
+	output_bytes.fill(0)
+	var input_buffer := rd.storage_buffer_create(input_bytes.size(), input_bytes)
+	var output_buffer := rd.storage_buffer_create(output_bytes.size(), output_bytes)
+	if not input_buffer.is_valid() or not output_buffer.is_valid():
+		result.failure = "unable to create storage buffers"
+		_free_compute_resources(rd, RID(), RID(), input_buffer, output_buffer, shader)
+		return result
+
+	var input_uniform := RDUniform.new()
+	input_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+	input_uniform.binding = 0
+	input_uniform.add_id(input_buffer)
+	var output_uniform := RDUniform.new()
+	output_uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+	output_uniform.binding = 1
+	output_uniform.add_id(output_buffer)
+	var uniforms: Array[RDUniform] = [input_uniform, output_uniform]
+	var uniform_set := rd.uniform_set_create(uniforms, shader, 0)
+	var pipeline := rd.compute_pipeline_create(shader)
+	if not rd.uniform_set_is_valid(uniform_set) or not rd.compute_pipeline_is_valid(pipeline):
+		result.failure = "unable to create compute uniform set or pipeline"
+		_free_compute_resources(rd, uniform_set, pipeline, input_buffer, output_buffer, shader)
+		return result
+
+	var group_count := ceili(float(compute_input.size()) / float(COMPUTE_LOCAL_SIZE))
+	var compute_list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(compute_list, pipeline)
+	rd.compute_list_bind_uniform_set(compute_list, uniform_set, 0)
+	rd.compute_list_dispatch(compute_list, group_count, 1, 1)
+	rd.compute_list_add_barrier(compute_list)
+	rd.compute_list_end()
+	result.dispatch_groups = group_count
+	result.barrier_inserted = true
+
+	var actual_bytes := rd.buffer_get_data(output_buffer)
+	var actual := actual_bytes.to_int32_array()
+	result.actual = _packed_int32_to_array(actual)
+	if actual_bytes.size() != output_bytes.size():
+		result.failure = "readback byte count mismatch: expected %d, got %d" % [output_bytes.size(), actual_bytes.size()]
+	elif actual != expected:
+		result.failure = "readback values differ from exact expected values"
+	else:
+		result.passed = true
+
+	_free_compute_resources(rd, uniform_set, pipeline, input_buffer, output_buffer, shader)
+	return result
+
+
+func _free_compute_resources(rd: RenderingDevice, uniform_set: RID, pipeline: RID, input_buffer: RID, output_buffer: RID, shader: RID) -> void:
+	for resource in [uniform_set, pipeline, input_buffer, output_buffer, shader]:
+		if resource.is_valid():
+			rd.free_rid(resource)
+
+
+func _save_root_viewport() -> Dictionary:
+	var result := {
+		"passed": false,
+		"failure": "",
+		"width": 0,
+		"height": 0,
+		"format": -1,
+		"png_path": _output_dir.path_join("frame.png"),
+		"rgba8_path": _output_dir.path_join("frame.rgba8"),
+		"raw_sha256": "",
+		"raw_byte_count": 0,
+		"sample_unique_colors": 0,
+		"samples": {},
+	}
+	var image := get_viewport().get_texture().get_image()
+	if image == null or image.is_empty():
+		result.failure = "root viewport image is empty"
+		return result
+	result.width = image.get_width()
+	result.height = image.get_height()
+	result.format = image.get_format()
+	if image.get_width() != WIDTH or image.get_height() != HEIGHT:
+		result.failure = "expected %dx%d, got %dx%d" % [WIDTH, HEIGHT, image.get_width(), image.get_height()]
+		return result
+
+	var rgba8: Image = image.duplicate()
+	rgba8.convert(Image.FORMAT_RGBA8)
+	var raw_bytes: PackedByteArray = rgba8.get_data()
+	result.raw_byte_count = raw_bytes.size()
+	result.raw_sha256 = _sha256(raw_bytes)
+	var raw_file := FileAccess.open(result.rgba8_path, FileAccess.WRITE)
+	if raw_file == null:
+		result.failure = "unable to open raw image output: %d" % FileAccess.get_open_error()
+		return result
+	raw_file.store_buffer(raw_bytes)
+	raw_file.close()
+	var png_error: int = rgba8.save_png(result.png_path)
+	if png_error != OK:
+		result.failure = "unable to save PNG: %d" % png_error
+		return result
+
+	var sample_points := {
+		"top_left": Vector2i(8, 8),
+		"center": Vector2i(160, 120),
+		"left_object": Vector2i(112, 116),
+		"right_object": Vector2i(211, 115),
+		"shader_band": Vector2i(160, 202),
+		"particle": Vector2i(160, 52),
+		"bottom_right": Vector2i(311, 231),
+	}
+	for sample_name in sample_points:
+		var point: Vector2i = sample_points[sample_name]
+		result.samples[sample_name] = _color_to_rgba8(rgba8.get_pixelv(point))
+
+	var unique_colors := {}
+	for y in range(8, HEIGHT, 16):
+		for x in range(8, WIDTH, 16):
+			unique_colors[str(_color_to_rgba8(rgba8.get_pixel(x, y)))] = true
+	result.sample_unique_colors = unique_colors.size()
+	if raw_bytes.size() != WIDTH * HEIGHT * 4:
+		result.failure = "unexpected RGBA8 byte count: %d" % raw_bytes.size()
+	elif unique_colors.size() < 12:
+		result.failure = "rendered image lacks expected color diversity: %d sampled colors" % unique_colors.size()
+	else:
+		result.passed = true
+	return result
+
+
+func _sha256(bytes: PackedByteArray) -> String:
+	var context := HashingContext.new()
+	if context.start(HashingContext.HASH_SHA256) != OK:
+		return ""
+	if context.update(bytes) != OK:
+		return ""
+	return context.finish().hex_encode()
+
+
+func _make_compute_input() -> PackedInt32Array:
+	return PackedInt32Array([
+		-13, -8, -3, -1, 0, 1, 2, 5,
+		7, 11, 19, 23, 31, 47, 63, 101,
+	])
+
+
+func _packed_int32_to_array(values: PackedInt32Array) -> Array[int]:
+	var result: Array[int] = []
+	for value in values:
+		result.append(value)
+	return result
+
+
+func _color_to_rgba8(color: Color) -> Array[int]:
+	return [
+		clampi(roundi(color.r * 255.0), 0, 255),
+		clampi(roundi(color.g * 255.0), 0, 255),
+		clampi(roundi(color.b * 255.0), 0, 255),
+		clampi(roundi(color.a * 255.0), 0, 255),
+	]
+
+
+func _rect_to_array(rect: Rect2) -> Array[float]:
+	return [rect.position.x, rect.position.y, rect.size.x, rect.size.y]
+
+
+func _write_result(result: Dictionary) -> void:
+	var encoded := JSON.stringify(result)
+	print(RESULT_PREFIX + encoded)
+	var result_path := _output_dir.path_join("fixture_result.json")
+	var file := FileAccess.open(result_path, FileAccess.WRITE)
+	if file != null:
+		file.store_string(encoded + "\n")
+		file.close()
