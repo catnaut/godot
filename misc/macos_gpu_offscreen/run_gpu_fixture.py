@@ -17,6 +17,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from final_output_parity import (
+    OFFSCREEN_SOURCE,
+    WINDOW_CAPTURE_MANIFEST,
+    WINDOW_REFERENCE_API,
+    WINDOW_REFERENCE_SOURCE,
+    ParityContractError,
+    compare_final_outputs,
+    load_window_reference,
+    validate_sdr_parity_metadata,
+)
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PROJECT = SCRIPT_DIR / "fixtures" / "gpu_validation"
@@ -25,11 +36,23 @@ OUTPUT_TAIL_BYTES = 12_000
 FIXTURE_SCHEMA_VERSION = 2
 FINAL_OUTPUT_NOT_READY_EXIT = 2
 PRE_FINAL_CAPTURE_SOURCE = "root_viewport_pre_final_blit"
-FINAL_OUTPUT_CAPTURE_SOURCE = "display_server_logical_screen_final_output"
+FINAL_OUTPUT_CAPTURE_SOURCE = OFFSCREEN_SOURCE
 FINAL_WIDTH = 320
 FINAL_HEIGHT = 240
 RESIZE_WIDTH = 257
 RESIZE_HEIGHT = 193
+WINDOW_CAPTURE_ENV = "GODOT_MTL_PRE_PRESENT_CAPTURE"
+WINDOW_CAPTURE_DIR_ENV = "GODOT_MTL_PRE_PRESENT_CAPTURE_DIR"
+WINDOW_CAPTURE_COUNT_ENV = "GODOT_MTL_PRE_PRESENT_CAPTURE_COUNT"
+WINDOW_CAPTURE_START_SEQUENCE_ENV = "GODOT_MTL_PRE_PRESENT_CAPTURE_START_SEQUENCE"
+WINDOW_CAPTURE_ARM_FILE_ENV = "GODOT_MTL_PRE_PRESENT_CAPTURE_ARM_FILE"
+WINDOW_CAPTURE_ENVIRONMENT = (
+    WINDOW_CAPTURE_ENV,
+    WINDOW_CAPTURE_DIR_ENV,
+    WINDOW_CAPTURE_COUNT_ENV,
+    WINDOW_CAPTURE_START_SEQUENCE_ENV,
+    WINDOW_CAPTURE_ARM_FILE_ENV,
+)
 NOT_READY_MARKERS = (
     "not available until its surface-less main RenderingDevice",
     "macos-offscreen display server is not available",
@@ -69,6 +92,31 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Runs per requested mode. Runs after the first must have identical RGBA8 pixels.",
     )
+    parser.add_argument(
+        "--capture-window-reference",
+        action="store_true",
+        help=(
+            "Opt in to the pre-present CAMetalDrawable capture for --mode window. "
+            "The capture is automatically required by --mode both."
+        ),
+    )
+    parser.add_argument(
+        "--window-capture-count",
+        type=int,
+        default=4,
+        help="Bounded number of consecutive armed drawable captures (1..256).",
+    )
+    parser.add_argument(
+        "--window-stable-frame-count",
+        type=int,
+        default=3,
+        help="Consecutive metadata/hash-identical frames required for implicit selection.",
+    )
+    parser.add_argument(
+        "--window-reference-present-sequence",
+        type=int,
+        help="Select this exact present sequence instead of stable-hash matching.",
+    )
     parser.add_argument("--max-mean-absolute-error", type=float, default=0.25)
     parser.add_argument("--channel-tolerance", type=int, default=3)
     parser.add_argument("--min-within-tolerance-pixel-ratio", type=float, default=0.999)
@@ -83,6 +131,25 @@ def parse_args() -> argparse.Namespace:
         parser.error("--timeout must be greater than zero")
     if args.repeat <= 0:
         parser.error("--repeat must be greater than zero")
+    if not 1 <= args.window_capture_count <= 256:
+        parser.error("--window-capture-count must be in [1, 256]")
+    if args.window_stable_frame_count < 2:
+        parser.error("--window-stable-frame-count must be at least 2")
+    if (
+        args.window_reference_present_sequence is None
+        and args.window_stable_frame_count > args.window_capture_count
+    ):
+        parser.error(
+            "--window-stable-frame-count cannot exceed --window-capture-count "
+            "without an explicit present sequence"
+        )
+    if (
+        args.window_reference_present_sequence is not None
+        and args.window_reference_present_sequence <= 0
+    ):
+        parser.error("--window-reference-present-sequence must be greater than zero")
+    if args.capture_window_reference and args.mode == "offscreen":
+        parser.error("--capture-window-reference requires a window run")
     if args.max_mean_absolute_error < 0:
         parser.error("--max-mean-absolute-error cannot be negative")
     if not 0 <= args.channel_tolerance <= 255:
@@ -261,6 +328,15 @@ def validate_capture_artifacts(
             f"got {width}x{height}"
         )
 
+    parity_metadata: dict[str, Any] | None = None
+    if expected_source == FINAL_OUTPUT_CAPTURE_SOURCE:
+        try:
+            parity_metadata = validate_sdr_parity_metadata(
+                capture.get("parity_metadata"), width, height, label
+            )
+        except ParityContractError as error:
+            failures.append(str(error))
+
     png_value = capture.get("png_path")
     rgba_value = capture.get("rgba8_path")
     png_path = Path(str(png_value)) if isinstance(png_value, str) else case_dir / "missing.png"
@@ -272,6 +348,8 @@ def validate_capture_artifacts(
         "capture_source": capture.get("capture_source"),
         "width": width,
         "height": height,
+        "canonical_format": capture.get("canonical_format"),
+        "parity_metadata": parity_metadata,
         "png_path": str(png_path),
         "rgba8_path": str(rgba_path),
     }
@@ -536,6 +614,52 @@ def build_command(
     return command
 
 
+def build_case_environment(
+    mode: str,
+    case_dir: Path,
+    capture_window_reference: bool,
+    window_capture_count: int,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    environment = os.environ.copy()
+    # Never inherit an accidental capture opt-in. A normal window case must
+    # retain the production path unless this runner explicitly requests it.
+    for variable in WINDOW_CAPTURE_ENVIRONMENT:
+        environment.pop(variable, None)
+
+    coordination: dict[str, Any] = {
+        "requested": capture_window_reference,
+        "capture_source": WINDOW_REFERENCE_SOURCE,
+        "capture_api": WINDOW_REFERENCE_API,
+        "capture_dir": None,
+        "manifest_path": None,
+        "arm_file": None,
+        "requested_count": 0,
+    }
+    if not capture_window_reference:
+        return environment, coordination
+    if mode != "window":
+        raise ValueError("CAMetalDrawable capture may only be enabled for a window case")
+
+    capture_dir = Path(
+        tempfile.mkdtemp(prefix="cametal-drawable-", dir=str(case_dir))
+    ).resolve()
+    arm_file = (capture_dir / "fixture_final_output.arm").resolve()
+    manifest_path = capture_dir / WINDOW_CAPTURE_MANIFEST
+    environment[WINDOW_CAPTURE_ENV] = "1"
+    environment[WINDOW_CAPTURE_DIR_ENV] = str(capture_dir)
+    environment[WINDOW_CAPTURE_COUNT_ENV] = str(window_capture_count)
+    environment[WINDOW_CAPTURE_ARM_FILE_ENV] = str(arm_file)
+    coordination.update(
+        {
+            "capture_dir": str(capture_dir),
+            "manifest_path": str(manifest_path),
+            "arm_file": str(arm_file),
+            "requested_count": window_capture_count,
+        }
+    )
+    return environment, coordination
+
+
 def classify_not_ready(mode: str, return_code: int | None, output: str) -> bool:
     return (
         mode == "offscreen"
@@ -552,6 +676,10 @@ def run_case(
     timeout: float,
     extra_arguments: list[str],
     validate_resize: bool,
+    capture_window_reference: bool,
+    window_capture_count: int,
+    window_stable_frame_count: int,
+    window_reference_present_sequence: int | None,
 ) -> dict[str, Any]:
     case_dir.mkdir(parents=True, exist_ok=True)
     command = build_command(
@@ -563,12 +691,30 @@ def run_case(
     timed_out = False
     terminated_by_runner = False
     launch_error = ""
+    environment: dict[str, str] = os.environ.copy()
+    capture_coordination: dict[str, Any] = {
+        "requested": capture_window_reference,
+        "capture_source": WINDOW_REFERENCE_SOURCE,
+        "capture_api": WINDOW_REFERENCE_API,
+    }
+    try:
+        environment, capture_coordination = build_case_environment(
+            mode,
+            case_dir,
+            capture_window_reference,
+            window_capture_count,
+        )
+    except (OSError, ValueError) as error:
+        launch_error = f"unable to prepare window capture: {error}"
     started = time.monotonic()
     try:
+        if launch_error:
+            raise OSError(launch_error)
         with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
             process = subprocess.Popen(
                 command,
                 cwd=project,
+                env=environment,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 start_new_session=True,
@@ -579,7 +725,8 @@ def run_case(
                 timed_out = True
                 terminated_by_runner = terminate_process_group(process) or terminated_by_runner
     except (OSError, subprocess.SubprocessError) as error:
-        launch_error = str(error)
+        if not launch_error:
+            launch_error = str(error)
     finally:
         if process is not None and process.poll() is None:
             terminated_by_runner = terminate_process_group(process) or terminated_by_runner
@@ -602,6 +749,7 @@ def run_case(
     final_output_not_ready = False
     artifacts: dict[str, Any] = {}
     final_output_artifacts: dict[str, Any] = {}
+    window_reference_artifacts: dict[str, Any] = {}
     if fixture is not None:
         if fixture.get("schema_version") != FIXTURE_SCHEMA_VERSION:
             failures.append(
@@ -628,6 +776,35 @@ def run_case(
             final_output_not_ready,
         ) = validate_final_output(case_dir, fixture, mode, validate_resize)
         failures.extend(final_output_failures)
+
+        fixture_coordination = fixture.get("window_reference_capture")
+        if not isinstance(fixture_coordination, dict):
+            failures.append("fixture result has no window_reference_capture object")
+        elif capture_window_reference:
+            if fixture_coordination.get("requested") is not True:
+                failures.append("window fixture did not acknowledge drawable capture")
+            if fixture_coordination.get("passed") is not True:
+                failures.append(
+                    "window fixture drawable coordination failed: "
+                    f"{fixture_coordination.get('failure')}"
+                )
+            if fixture_coordination.get("capture_source") != WINDOW_REFERENCE_SOURCE:
+                failures.append("window fixture reported a non-CAMetalDrawable capture source")
+            if fixture_coordination.get("capture_api") != WINDOW_REFERENCE_API:
+                failures.append("window fixture reported a non-CAMetalDrawable capture API")
+            if fixture_coordination.get("arm_file") != capture_coordination.get("arm_file"):
+                failures.append("window fixture capture arm-file metadata mismatch")
+            if fixture_coordination.get("requested_count") != window_capture_count:
+                failures.append("window fixture capture-count metadata mismatch")
+            waited = fixture_coordination.get("post_draw_frames_waited")
+            if not isinstance(waited, int) or isinstance(waited, bool) or waited < window_capture_count + 1:
+                failures.append(
+                    "window fixture did not remain alive for capture_count + 1 post-draw frames"
+                )
+            if fixture_coordination.get("marker_created") is not True:
+                failures.append("window fixture did not create the capture arm marker")
+        elif fixture_coordination.get("requested") is not False:
+            failures.append("uncaptured case unexpectedly enabled drawable capture")
 
         fixture_failures = fixture.get("failures")
         readiness_failures = fixture.get("readiness_failures")
@@ -672,6 +849,24 @@ def run_case(
         if return_code != 0:
             failures.append(f"Godot exited with {return_code}")
 
+    if capture_window_reference:
+        manifest_value = capture_coordination.get("manifest_path")
+        arm_value = capture_coordination.get("arm_file")
+        if not isinstance(manifest_value, str) or not isinstance(arm_value, str):
+            failures.append("runner has incomplete window capture coordination metadata")
+        else:
+            try:
+                window_reference_artifacts = load_window_reference(
+                    Path(manifest_value),
+                    case_dir / "window_reference.rgba8",
+                    window_stable_frame_count,
+                    explicit_present_sequence=window_reference_present_sequence,
+                    expected_size=(FINAL_WIDTH, FINAL_HEIGHT),
+                    expected_arm_file=Path(arm_value),
+                )
+            except ParityContractError as error:
+                failures.append(f"window drawable capture: {error}")
+
     if failures:
         status = "fail"
         passed = False
@@ -709,6 +904,8 @@ def run_case(
         "artifacts": artifacts,
         "final_output_artifacts": final_output_artifacts,
         "final_artifacts": final_output_artifacts.get("primary", {}),
+        "window_reference_capture": capture_coordination,
+        "window_reference_artifacts": window_reference_artifacts,
     }
 
 
@@ -849,6 +1046,9 @@ def main() -> int:
             "status": "fail",
             "passed": False,
             "failures": configuration_failures,
+            "window_reference": WINDOW_REFERENCE_SOURCE,
+            "window_reference_api": WINDOW_REFERENCE_API,
+            "offscreen_source": OFFSCREEN_SOURCE,
         }
         emit_result(result, args.json_output)
         return 1
@@ -861,6 +1061,7 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     requested_mode = "window" if args.mode == "normal" else args.mode
     modes = ["window", "offscreen"] if requested_mode == "both" else [requested_mode]
+    capture_window_reference = requested_mode == "both" or args.capture_window_reference
     cases: dict[str, list[dict[str, Any]]] = {}
     for mode in modes:
         cases[mode] = []
@@ -875,6 +1076,10 @@ def main() -> int:
                     args.timeout,
                     args.extra_godot_arg,
                     args.validate_resize,
+                    capture_window_reference and mode == "window",
+                    args.window_capture_count,
+                    args.window_stable_frame_count,
+                    args.window_reference_present_sequence,
                 )
             )
             if cases[mode][-1]["status"] in (
@@ -890,9 +1095,17 @@ def main() -> int:
             "window_vs_offscreen": None,
         },
         "final_output": {
-            "role": "required_offscreen_only",
-            "normal_window_capture": "intentionally_not_attempted",
-            "determinism": {"offscreen": []},
+            "role": (
+                "required_window_vs_offscreen"
+                if requested_mode == "both"
+                else "single_mode_validation"
+            ),
+            "window_reference": WINDOW_REFERENCE_SOURCE,
+            "window_reference_api": WINDOW_REFERENCE_API,
+            "offscreen_source": OFFSCREEN_SOURCE,
+            "window_capture_requested": capture_window_reference,
+            "determinism": {"window": [], "offscreen": []},
+            "window_vs_offscreen": None,
         },
     }
     comparison_failures: list[str] = []
@@ -927,12 +1140,35 @@ def main() -> int:
                 0.0,
                 1.0,
                 artifact_key="final_artifacts",
-                comparison_source="display_server_logical_screen_final_output",
+                comparison_source=OFFSCREEN_SOURCE,
             )
             comparisons["final_output"]["determinism"]["offscreen"].append(comparison)
             if not comparison["exact_pixels"]:
                 comparison_failures.append(
                     f"offscreen final output run 1 and run {run_index + 1} "
+                    "are not pixel-exact"
+                )
+
+    window_cases = cases.get("window", [])
+    if (
+        capture_window_reference
+        and window_cases
+        and all(case["passed"] for case in window_cases)
+    ):
+        for run_index in range(1, len(window_cases)):
+            comparison = compare_rgba8(
+                window_cases[0],
+                window_cases[run_index],
+                0,
+                0.0,
+                1.0,
+                artifact_key="window_reference_artifacts",
+                comparison_source=WINDOW_REFERENCE_SOURCE,
+            )
+            comparisons["final_output"]["determinism"]["window"].append(comparison)
+            if not comparison["exact_pixels"]:
+                comparison_failures.append(
+                    f"window drawable reference run 1 and run {run_index + 1} "
                     "are not pixel-exact"
                 )
 
@@ -955,6 +1191,40 @@ def main() -> int:
         if not cross_comparison["passed"]:
             auxiliary_findings.append(
                 "auxiliary window/offscreen pre-final-blit images exceeded tolerance"
+            )
+
+
+    if requested_mode == "both" and cases["window"] and cases["offscreen"]:
+        window_reference = cases["window"][0]["window_reference_artifacts"]
+        offscreen_candidate = cases["offscreen"][0]["final_artifacts"]
+        if window_reference and offscreen_candidate:
+            final_comparison = compare_final_outputs(
+                window_reference,
+                offscreen_candidate,
+                args.channel_tolerance,
+                args.max_mean_absolute_error,
+                args.min_within_tolerance_pixel_ratio,
+            )
+        else:
+            final_comparison = {
+                "comparison_source": "final_output_pre_present",
+                "window_reference": WINDOW_REFERENCE_SOURCE,
+                "window_reference_api": WINDOW_REFERENCE_API,
+                "offscreen_source": OFFSCREEN_SOURCE,
+                "passed": False,
+                "source_match": False,
+                "metadata_match": False,
+                "pixel_comparison_performed": False,
+                "failure": "required window or offscreen final-output artifact is unavailable",
+            }
+        comparisons["final_output"]["window_vs_offscreen"] = final_comparison
+        parity_deferred_by_not_ready = any(
+            case["status"] in ("not_ready", "final_output_not_ready")
+            for case in (cases["window"][0], cases["offscreen"][0])
+        )
+        if not final_comparison["passed"] and not parity_deferred_by_not_ready:
+            comparison_failures.append(
+                "CAMetalDrawable/offscreen logical-texture final outputs failed parity"
             )
 
     flat_cases = [case for mode_cases in cases.values() for case in mode_cases]
@@ -988,6 +1258,13 @@ def main() -> int:
         "requested_mode": requested_mode,
         "repeat": args.repeat,
         "validate_resize": args.validate_resize,
+        "window_reference": WINDOW_REFERENCE_SOURCE,
+        "window_reference_api": WINDOW_REFERENCE_API,
+        "offscreen_source": OFFSCREEN_SOURCE,
+        "window_capture_requested": capture_window_reference,
+        "window_capture_count": args.window_capture_count,
+        "window_stable_frame_count": args.window_stable_frame_count,
+        "window_reference_present_sequence": args.window_reference_present_sequence,
         "godot": str(godot),
         "project": str(project),
         "output_dir": str(output_dir),

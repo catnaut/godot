@@ -10,6 +10,11 @@ const COMPUTE_LOCAL_SIZE := 8
 const CAPTURE_SCHEMA_VERSION := 1
 const RESIZE_SETTLE_FRAMES := 2
 const RESIZE_WAIT_FRAME_LIMIT := 120
+const WINDOW_CAPTURE_ENV := "GODOT_MTL_PRE_PRESENT_CAPTURE"
+const WINDOW_CAPTURE_ARM_FILE_ENV := "GODOT_MTL_PRE_PRESENT_CAPTURE_ARM_FILE"
+const WINDOW_CAPTURE_COUNT_ENV := "GODOT_MTL_PRE_PRESENT_CAPTURE_COUNT"
+const WINDOW_CAPTURE_MAX_FRAMES := 256
+const FINAL_OUTPUT_CAPTURE_SOURCE := "logical_texture_final_blit"
 const COMPUTE_SOURCE := """
 #version 450
 
@@ -335,6 +340,10 @@ func _run_validation() -> void:
 	if not pre_final_blit.passed:
 		failures.append("pre-final-blit viewport validation failed: %s" % pre_final_blit.failure)
 
+	var window_reference_capture: Dictionary = await _coordinate_window_reference_capture(renderer.display_server)
+	if window_reference_capture.requested and not window_reference_capture.passed:
+		failures.append("window drawable capture coordination failed: %s" % window_reference_capture.failure)
+
 	var final_output: Dictionary = await _capture_final_output(renderer.display_server)
 	if renderer.display_server == "macos-offscreen":
 		if final_output.status == "not_ready":
@@ -380,6 +389,7 @@ func _run_validation() -> void:
 		},
 		"pre_final_blit": pre_final_blit,
 		"final_output": final_output,
+		"window_reference_capture": window_reference_capture,
 	}
 	_write_result(result)
 	get_tree().quit(exit_code)
@@ -515,6 +525,54 @@ func _save_root_viewport() -> Dictionary:
 	)
 
 
+func _coordinate_window_reference_capture(display_server_name: String) -> Dictionary:
+	var result := {
+		"requested": false,
+		"passed": true,
+		"failure": "",
+		"capture_source": "cametal_drawable_pre_present",
+		"capture_api": "CAMetalDrawable",
+		"arm_file": "",
+		"requested_count": 0,
+		"marker_created": false,
+		"post_draw_frames_waited": 0,
+	}
+	if display_server_name == "macos-offscreen" or OS.get_environment(WINDOW_CAPTURE_ENV) != "1":
+		return result
+
+	result.requested = true
+	var arm_file := OS.get_environment(WINDOW_CAPTURE_ARM_FILE_ENV)
+	var count_text := OS.get_environment(WINDOW_CAPTURE_COUNT_ENV)
+	var requested_count := count_text.to_int()
+	result.arm_file = arm_file
+	result.requested_count = requested_count
+	if arm_file.is_empty() or not arm_file.is_absolute_path():
+		result.passed = false
+		result.failure = "%s must name an absolute marker path" % WINDOW_CAPTURE_ARM_FILE_ENV
+		return result
+	if str(requested_count) != count_text or requested_count < 1 or requested_count > WINDOW_CAPTURE_MAX_FRAMES:
+		result.passed = false
+		result.failure = "%s must be an integer in [1, %d]" % [WINDOW_CAPTURE_COUNT_ENV, WINDOW_CAPTURE_MAX_FRAMES]
+		return result
+
+	var marker := FileAccess.open(arm_file, FileAccess.WRITE)
+	if marker == null:
+		result.passed = false
+		result.failure = "unable to create capture arm marker: %d" % FileAccess.get_open_error()
+		return result
+	marker.store_string("gpu_fixture_final_output_stable\n")
+	marker.close()
+	result.marker_created = true
+
+	# The capture hook includes the first present which observes the marker. An
+	# extra completed draw keeps the process alive beyond the bounded range so
+	# its final asynchronous copy can finish before fixture shutdown.
+	for _frame in range(requested_count + 1):
+		await RenderingServer.frame_post_draw
+		result.post_draw_frames_waited += 1
+	return result
+
+
 func _capture_final_output(display_server_name: String) -> Dictionary:
 	if display_server_name != "macos-offscreen":
 		return {
@@ -536,7 +594,7 @@ func _capture_final_output(display_server_name: String) -> Dictionary:
 		return {
 			"schema_version": CAPTURE_SCHEMA_VERSION,
 			"capture_schema": "godot_macos_gpu_final_output_v1",
-			"capture_source": "display_server_logical_screen_final_output",
+			"capture_source": FINAL_OUTPUT_CAPTURE_SOURCE,
 			"capture_api": "DisplayServer.screen_get_image",
 			"stage": "post_final_compositor_blit",
 			"attempted": true,
@@ -550,7 +608,7 @@ func _capture_final_output(display_server_name: String) -> Dictionary:
 	var result := _save_rgba8_capture(
 		primary_image,
 		"final_screen",
-		"display_server_logical_screen_final_output",
+		FINAL_OUTPUT_CAPTURE_SOURCE,
 		"post_final_compositor_blit",
 		Vector2i(WIDTH, HEIGHT),
 		"rec709_nonlinear_srgb",
@@ -568,7 +626,7 @@ func _capture_final_output(display_server_name: String) -> Dictionary:
 	var repeat := _save_rgba8_capture(
 		repeat_image,
 		"final_screen_repeat",
-		"display_server_logical_screen_final_output",
+		FINAL_OUTPUT_CAPTURE_SOURCE,
 		"post_final_compositor_blit",
 		Vector2i(WIDTH, HEIGHT),
 		"rec709_nonlinear_srgb",
@@ -627,7 +685,7 @@ func _run_resize_validation(initial_sha256: String) -> Dictionary:
 	var same_size := _save_rgba8_capture(
 		same_size_image,
 		"final_screen_same_size",
-		"display_server_logical_screen_final_output",
+		FINAL_OUTPUT_CAPTURE_SOURCE,
 		"post_final_compositor_blit",
 		Vector2i(WIDTH, HEIGHT),
 		"rec709_nonlinear_srgb",
@@ -653,7 +711,7 @@ func _run_resize_validation(initial_sha256: String) -> Dictionary:
 	var resized := _save_rgba8_capture(
 		resized_image,
 		"final_screen_257x193",
-		"display_server_logical_screen_final_output",
+		FINAL_OUTPUT_CAPTURE_SOURCE,
 		"post_final_compositor_blit",
 		Vector2i(RESIZE_WIDTH, RESIZE_HEIGHT),
 		"rec709_nonlinear_srgb",
@@ -672,7 +730,7 @@ func _run_resize_validation(initial_sha256: String) -> Dictionary:
 	var restored := _save_rgba8_capture(
 		restored_image,
 		"final_screen_restored",
-		"display_server_logical_screen_final_output",
+		FINAL_OUTPUT_CAPTURE_SOURCE,
 		"post_final_compositor_blit",
 		Vector2i(WIDTH, HEIGHT),
 		"rec709_nonlinear_srgb",
@@ -752,6 +810,7 @@ func _save_rgba8_capture(image: Image, stem: String, capture_source: String, sta
 		"samples": {},
 		"calibration_pixels": {},
 		"calibration_passed": false,
+		"parity_metadata": _final_output_parity_metadata() if capture_source == FINAL_OUTPUT_CAPTURE_SOURCE else {},
 	}
 	if image == null or image.is_empty():
 		result.failure = "capture image is empty"
@@ -760,6 +819,9 @@ func _save_rgba8_capture(image: Image, stem: String, capture_source: String, sta
 	result.height = image.get_height()
 	result.format = image.get_format()
 	result.source_image_format = image.get_format()
+	if capture_source == FINAL_OUTPUT_CAPTURE_SOURCE:
+		result.parity_metadata.width = image.get_width()
+		result.parity_metadata.height = image.get_height()
 	if image.get_size() != expected_size:
 		result.failure = "expected %dx%d, got %dx%d" % [expected_size.x, expected_size.y, image.get_width(), image.get_height()]
 		return result
@@ -846,6 +908,26 @@ func _final_output_color_space_metadata() -> Dictionary:
 		"reported": null,
 		"reported_by_capture_api": false,
 		"note": "DisplayServer.screen_get_image does not expose screen color-space metadata",
+	}
+
+
+func _final_output_parity_metadata() -> Dictionary:
+	return {
+		"pixel_format": "MTLPixelFormatBGRA8Unorm",
+		"pixel_format_value": 80,
+		"rd_format": "DATA_FORMAT_B8G8R8A8_UNORM",
+		"component_type": "UNORM",
+		"component_bits": 8,
+		"source_channel_order": "BGRA",
+		"canonical_channel_order": "RGBA",
+		"orientation": "top_to_bottom",
+		"color_space": "COLOR_SPACE_REC709_NONLINEAR_SRGB",
+		"hdr_enabled": false,
+		"hdr_reference_luminance_nits": 200.0,
+		"hdr_linear_luminance_scale": 200.0,
+		"hdr_max_luminance_nits": 1000.0,
+		"hdr_max_linear_output_value": 5.0,
+		"pre_rotation_degrees": 0,
 	}
 
 

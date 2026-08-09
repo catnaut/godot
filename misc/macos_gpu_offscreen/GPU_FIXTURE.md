@@ -35,7 +35,12 @@ Every successful run checks all of the following:
   `DisplayServer.screen_get_image()` reads the texture-backed logical screen's
   final compositor output. It is saved as `final_screen.png` and tightly packed
   `final_screen.rgba8`, then captured again after two completed frames for an
-  exact stability check; and
+  exact stability check;
+- for an explicitly enabled normal-window reference, the fixture creates the
+  runner-provided arm marker only after its deterministic content is stable,
+  then remains alive for the bounded capture count plus one completed draw;
+  the Metal hook captures the real `CAMetalDrawable` after the final blit and
+  before present; and
 - asymmetric red/top-left and blue/bottom-right calibration patches verify
   channel order and orientation. Every capture records its source, stage,
   source/canonical image format, expected color space, dimensions, hashes, and
@@ -44,8 +49,15 @@ Every successful run checks all of the following:
 The normal-window case deliberately does **not** call
 `DisplayServer.screen_get_image()`: on the macOS window DisplayServer that API
 is a physical-screen screenshot, not the swapchain's final drawable contents.
-Consequently, root-viewport window/offscreen comparison is retained only as an
-auxiliary pre-final-blit signal; it is not presented as final-output parity.
+The `both` runner mode instead enables the opt-in pre-present Metal hook. A
+normal `window` run without `--capture-window-reference` removes inherited
+capture variables and retains the production path. Root-viewport comparison
+remains only an auxiliary signal and is never accepted as final-output parity.
+
+The exact manifest, normalization, frame-selection, and metadata gates are in
+[FINAL_OUTPUT_PARITY_CONTRACT.md](FINAL_OUTPUT_PARITY_CONTRACT.md). In
+particular, CoreGraphics/WindowServer screenshots and root-viewport artifacts
+are rejected as the required window reference.
 
 The raw image is part of the test contract. It avoids treating differences in
 PNG encoders or metadata as pixel differences, while the PNG remains the
@@ -71,8 +83,10 @@ produced byte-identical PNG and RGBA8 output. Exact hashes are a same-machine,
 same-build determinism check; they are not golden hashes for other GPU models
 or engine revisions. The offscreen logical-screen capture must match its
 repeat capture exactly. Across repeated offscreen processes, the runner also
-requires exact final RGBA8 output. Configurable per-channel tolerance applies
-only to the auxiliary window/offscreen pre-final-blit comparison.
+requires exact final RGBA8 output. Repeated selected drawable references are
+also exact. Configurable per-channel/aggregate tolerances apply to the required
+drawable/offscreen final comparison and the separately labeled auxiliary
+pre-final-blit comparison.
 
 With `--validate-resize`, offscreen additionally checks a same-size 320x240
 no-op followed by 320x240 -> 257x193 -> 320x240. Each real resize must emit a
@@ -112,7 +126,8 @@ python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
   --output-dir /private/tmp/godot-gpu-offscreen-resize
 ```
 
-Run both and compare their first successful images:
+Run both and require final-output parity. This automatically enables a bounded
+normal-window capture using a unique per-run directory and arm marker:
 
 ```sh
 python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
@@ -123,6 +138,18 @@ python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
   --max-mean-absolute-error 0.25 \
   --min-within-tolerance-pixel-ratio 0.999 \
   --json-output /private/tmp/godot-gpu/result.json
+```
+
+Capture and validate a window reference without starting an offscreen case:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
+  --godot /path/to/godot.macos.editor.dev.arm64 \
+  --mode window \
+  --capture-window-reference \
+  --window-capture-count 4 \
+  --window-stable-frame-count 3 \
+  --output-dir /private/tmp/godot-gpu-window-reference
 ```
 
 The runner starts every Godot process in a new process group, applies a hard
@@ -150,8 +177,14 @@ For each image comparison the JSON includes PNG and RGBA8 SHA-256 values,
 exact-file and exact-pixel booleans, differing channel/pixel counts, exact and
 within-tolerance pixel ratios, mean absolute error, RMS error, maximum error,
 and per-channel mean/maximum errors. Repeated offscreen final-output captures
-must be exactly pixel-identical. The pre-final-blit comparisons are labeled
-`auxiliary`; only their window/offscreen comparison uses configured tolerance.
+and repeated selected window references must be exactly pixel-identical. The
+required cross-mode comparison is labeled with
+`window_reference=cametal_drawable_pre_present`,
+`window_reference_api=CAMetalDrawable`, and
+`offscreen_source=logical_texture_final_blit`. It verifies dimensions, pixel/RD
+format, component width/type, channel order, orientation, color space, HDR
+state, luminance metadata, and pre-rotation before reading pixels. PNG is not a
+parity input. Pre-final-blit comparisons remain labeled `auxiliary`.
 
 ## Artifacts
 
@@ -164,6 +197,9 @@ Each `MODE/run_N` directory contains:
   required logical-screen final output;
 - on a passing offscreen run, `final_screen_repeat.png` and
   `final_screen_repeat.rgba8`: the same-process final-output stability capture;
+- on a capture-enabled window run, `cametal-drawable-*/capture_manifest.json`,
+  per-present tight BGRA `.raw`/metadata artifacts, the fixture arm marker, and
+  runner-normalized `window_reference.rgba8`;
 - when resize validation is requested, `final_screen_same_size.*`,
   `final_screen_257x193.*`, and `final_screen_restored.*`;
 - `fixture_result.json`: the project's own full result;

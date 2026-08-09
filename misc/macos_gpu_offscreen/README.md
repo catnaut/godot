@@ -8,7 +8,10 @@ native-window probes used alongside that GPU fixture.
 
 The final compositor output readback boundary, normal-window reference capture,
 and resize/parity validation contract are documented in
-[READBACK_PARITY_AUDIT.md](READBACK_PARITY_AUDIT.md).
+[READBACK_PARITY_AUDIT.md](READBACK_PARITY_AUDIT.md). The runner's strict
+`CAMetalDrawable` manifest, frame-matching, BGRA normalization, and comparison
+rules are in
+[FINAL_OUTPUT_PARITY_CONTRACT.md](FINAL_OUTPUT_PARITY_CONTRACT.md).
 
 ## Native-window probes
 

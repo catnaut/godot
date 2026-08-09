@@ -220,8 +220,9 @@ implemented:
 - keep `viewport_pre_blit.png`/`.rgba8` only as an informational diagnostic;
 - save `final_screen.raw` in its native format and
   `final_screen.rgba8`/`.png` in canonical RGBA8 for SDR;
-- set `capture_source` to `texture_screen` for offscreen and to `drawable` (or
-  explicitly `final_blit_mirror`) for the normal reference;
+- set `capture_source` to `logical_texture_final_blit` for offscreen and to
+  `cametal_drawable_pre_present` for the required normal reference; an
+  explicitly labeled `final_blit_mirror` remains diagnostic-only;
 - include format, color space, channel order, dimensions, generation/frame,
   and luminance metadata in the result object;
 - add asymmetric red, blue, top, and bottom calibration markers so channel
@@ -233,6 +234,10 @@ Capture after `frame_post_draw`. A resize case should capture `320x240`, set the
 logical window to `257x193`, wait for the resize callback and two completed
 draws, capture `257x193`, then resize back and capture again. Each artifact must
 have a matching byte count and metadata generation.
+
+The integrated runner's exact bounded-manifest and candidate-independent frame
+selection rules are specified in
+[FINAL_OUTPUT_PARITY_CONTRACT.md](FINAL_OUTPUT_PARITY_CONTRACT.md).
 
 ### Comparison gates
 
