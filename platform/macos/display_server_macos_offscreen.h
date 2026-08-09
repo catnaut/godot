@@ -32,6 +32,9 @@
 
 #include "servers/display/display_server_headless.h"
 
+class RenderingContextDriver;
+class RenderingDevice;
+
 // A logical macOS display for the GPU offscreen runtime. This class is kept in
 // a C++ translation unit on purpose: its display state must never acquire an
 // AppKit, QuartzCore, window, view, layer, or native display dependency.
@@ -49,13 +52,18 @@ class DisplayServerMacOSOffscreen : public DisplayServerHeadless {
 	ObjectID attached_instance_id;
 	Callable rect_changed_callback;
 
+#if defined(RD_ENABLED)
+	RenderingContextDriver *rendering_context = nullptr;
+	RenderingDevice *rendering_device = nullptr;
+#endif
+
 	static Size2i _sanitize_resolution(const Size2i &p_resolution);
 	static bool _is_main_window(DisplayServerEnums::WindowID p_window);
 
-	// The factory stays fail-closed until this initializes the surface-less main
-	// RenderingDevice and its texture-backed output. It must return OK only after
-	// the output is ready for the compositor's final blit.
+	// This stage initializes the surface-less main RenderingDevice. Rendering is
+	// deliberately pre-blit until a later texture-backed output stage exists.
 	Error _initialize_rendering(const String &p_rendering_driver);
+	void _finalize_rendering();
 
 	explicit DisplayServerMacOSOffscreen(const Size2i &p_resolution);
 
