@@ -267,4 +267,3 @@ directories. Every process must complete compute and final-screen readback,
 produce the expected hashes for its deterministic scene, and remain invisible
 to both native-window probes. A timeout, artifact collision, cross-process
 metadata mismatch, or any WindowServer entry is a failure.
-

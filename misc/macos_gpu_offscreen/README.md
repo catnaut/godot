@@ -5,6 +5,10 @@ root-viewport readback, and window/offscreen comparison runner are documented
 in [GPU_FIXTURE.md](GPU_FIXTURE.md). The tools below provide the independent
 native-window probes used alongside that GPU fixture.
 
+The final compositor output readback boundary, normal-window reference capture,
+and resize/parity validation contract are documented in
+[READBACK_PARITY_AUDIT.md](READBACK_PARITY_AUDIT.md).
+
 ## Native-window probes
 
 These development-only tools provide two independent checks for the strict
