@@ -36,6 +36,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/string/string_builder.h"
+#include "core/templates/safe_refcount.h"
 #include "core/version.h"
 #include "servers/rendering/shader_include_db.h"
 
@@ -599,6 +600,9 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
 
 static const char *shader_file_header = "GDSC";
 static const uint32_t cache_file_version = 4;
+#ifdef MACOS_ENABLED
+static SafeNumeric<uint64_t> shader_cache_temp_file_counter;
+#endif
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);
@@ -692,11 +696,39 @@ void ShaderRD::_save_to_cache(Version *p_version, int p_group) {
 	ERR_FAIL_COND(!shader_cache_user_dir_valid);
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	const String &path = _get_cache_file_path(p_version, p_group, api_safe_name, true);
+	PackedByteArray shader_cache_bytes = ShaderRD::save_shader_cache_bytes(group_to_variant_map[p_group], p_version->variant_data);
+
+#ifdef MACOS_ENABLED
+	// Publish complete cache files with a same-directory rename. On macOS this
+	// uses rename(2), so readers see either the previous file or the complete
+	// replacement, never a partially written file. Multiple processes compiling
+	// the same cache key may race to publish; the last complete file wins.
+	const String temp_path = vformat("%s.%d.%d.%d.tmp", path, OS::get_singleton()->get_process_id(), OS::get_singleton()->get_ticks_usec(), shader_cache_temp_file_counter.increment());
+	Error write_error = OK;
+	Ref<FileAccess> f = FileAccess::open(temp_path, FileAccess::WRITE, &write_error);
+	if (f.is_null()) {
+		DirAccess::remove_absolute(temp_path);
+		ERR_FAIL_MSG(vformat("Unable to create temporary shader cache file at %s.", temp_path));
+	}
+	const bool write_succeeded = f->store_buffer(shader_cache_bytes);
+	f->flush();
+	write_error = f->get_error();
+	f.unref();
+	if (!write_succeeded || write_error != OK) {
+		DirAccess::remove_absolute(temp_path);
+		ERR_FAIL_MSG(vformat("Unable to write temporary shader cache file at %s.", temp_path));
+	}
+
+	Error rename_error = DirAccess::rename_absolute(temp_path, path);
+	if (rename_error != OK) {
+		DirAccess::remove_absolute(temp_path);
+		ERR_FAIL_MSG(vformat("Unable to publish shader cache file at %s.", path));
+	}
+#else
 	Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
 	ERR_FAIL_COND(f.is_null());
-
-	PackedByteArray shader_cache_bytes = ShaderRD::save_shader_cache_bytes(group_to_variant_map[p_group], p_version->variant_data);
 	f->store_buffer(shader_cache_bytes);
+#endif
 }
 
 void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
