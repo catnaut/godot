@@ -1,0 +1,473 @@
+# macOS GPU Offscreen Mode: Metal and RenderingDevice architecture audit
+
+Status: design only; no implementation is included in this change.
+
+Audited revision: Godot `4.7.1-stable` (`a13da4f`).
+
+## Goal and invariants
+
+The target mode is a macOS-only GPU offscreen runtime mode. It must use the normal Metal `RenderingDevice` and Forward+ renderer, but it must never create an `NSWindow`, `CAMetalLayer`, or `CAMetalDrawable`, and it must never issue a native present operation.
+
+The implementation must preserve these invariants:
+
+1. `MTL::CreateSystemDefaultDevice()` creates the real GPU device.
+2. Scene rendering, shaders, GPU particles, post-processing, and user `RenderingDevice` compute workloads use the normal renderer and resource paths.
+3. The root viewport has a deterministic logical pixel size and remains render-visible.
+4. The final compositor blit is retained so output format, color conversion, content scaling, letterboxing, and debanding match windowed Metal mode.
+5. Frame submission is retained, but native display presentation is absent by construction.
+6. The completed output is an ordinary `RenderingDevice` texture that can be read back or saved.
+7. The mode is explicit and is not an alias for `--headless`, the dummy renderer, a hidden window, or the existing `GODOT_MTL_OFF_SCREEN` experiment.
+
+## Executive conclusion
+
+Metal device and `RenderingDevice` initialization already work without a display surface. Compute is also surface-independent. Forward+ renders every viewport into an ordinary render target before the compositor performs the final screen blit. The only hard coupling is the current representation of the main `RenderingDevice` and final output as a presentable screen.
+
+The recommended seam is therefore **an offscreen screen/output implemented inside `RenderingDevice` with ordinary RD textures and framebuffers, not a Metal `Surface` or swapchain**. A logical macOS display backend can keep `MAIN_WINDOW_ID` and its size semantics while never calling `RenderingContextDriver::window_create()`. The renderer can still call `draw_viewports(true)` and execute the existing final blit into the offscreen framebuffer. Because no swapchain is acquired or added to `Frame::swap_chains_to_present`, normal command buffers are submitted but `command_queue_execute_and_present()` and all drawable APIs are unreachable.
+
+This is a smaller and safer long-term seam than repairing the current Metal `SurfaceOffscreen`: it provides normal RID lifetime and hazard tracking, makes readback straightforward, preserves the final compositor shader, and leaves native Metal window presentation unchanged.
+
+## Current Metal and display path
+
+### Device creation does not depend on a window
+
+The real Metal device path is:
+
+```text
+DisplayServerMacOS constructor
+  -> RenderingContextDriverMetal::initialize()
+       -> MTL::CreateSystemDefaultDevice()
+       -> MetalDeviceProperties and GPU identity
+  -> RenderingDevice::initialize(context, main_window)
+       -> context->driver_create()
+       -> MTL3::RenderingDeviceDriverMetal
+       -> RenderingDeviceDriverMetal::_initialize()
+       -> RenderingDeviceDriverMetal::_create_device()
+       -> MTL3::RenderingDeviceDriverMetal::_create_device()
+            -> device->newCommandQueue()
+```
+
+Relevant source:
+
+- `drivers/metal/rendering_context_driver_metal.cpp:60`, `RenderingContextDriverMetal::initialize()`, creates the device with `MTL::CreateSystemDefaultDevice()` at line 65 and fills the Apple GPU device record at lines 71-76.
+- `drivers/metal/rendering_context_driver_metal.cpp:90`, `RenderingContextDriverMetal::driver_create()`, constructs the Metal 3 driver.
+- `drivers/metal/rendering_device_driver_metal.cpp:2775`, `RenderingDeviceDriverMetal::_create_device()`, takes the already-created `MTL::Device` from the context.
+- `drivers/metal/rendering_device_driver_metal.cpp:2861`, `RenderingDeviceDriverMetal::_initialize()`, creates device properties, pixel formats, resource cache, shader container, and copy queue without consulting a surface.
+- `drivers/metal/rendering_device_driver_metal3.cpp:94`, `MTL3::RenderingDeviceDriverMetal::_create_device()`, creates the real `MTLCommandQueue` at line 98.
+- `drivers/metal/rendering_device_driver_metal.cpp:2428`, `get_resource_native_handle()`, exposes nonzero native handles for `DRIVER_RESOURCE_LOGICAL_DEVICE` and `DRIVER_RESOURCE_COMMAND_QUEUE` at lines 2430-2441. These are useful validation probes.
+
+There should be an explicit null check immediately after `MTL::CreateSystemDefaultDevice()` in the implementation. The current code dereferences it at line 68 without checking.
+
+### Native window and Surface creation
+
+The native display path is currently inseparable inside `DisplayServerMacOS::_create_window()`:
+
+```text
+DisplayServerMacOS::_create_window()
+  -> [[GodotWindow alloc] initWithContentRect:...]
+  -> GodotContentView
+  -> setWantsLayer:YES
+  -> [view layer]
+  -> WindowPlatformData.metal.layer = CA::MetalLayer*
+  -> RenderingContextDriver::window_create(window_id, platform_data)
+  -> RenderingContextDriverMetal::surface_create(platform_data)
+  -> SurfaceLayer(CA::MetalLayer*, MTL::Device*)
+```
+
+Relevant source:
+
+- `platform/macos/display_server_macos.mm:108`, `DisplayServerMacOS::_create_window()`.
+- The `GodotWindow` allocation is at lines 136-141; the content view and `setWantsLayer:TRUE` are at lines 145-151; the layer is obtained at line 170.
+- The Metal layer is placed in `RenderingContextDriverMetal::WindowPlatformData` at lines 202-204, followed by `rendering_context->window_create()` at line 206.
+- `servers/rendering/rendering_context_driver.cpp:36-53` maps a logical `WindowID` to a `SurfaceID`; `window_create()` always calls the backend's `surface_create()`.
+- `drivers/metal/rendering_context_driver_metal.h:81-84` shows that Metal `WindowPlatformData` contains only a `CA::MetalLayer *`.
+- `platform/macos/display_server_macos.mm:3786-3927`, the `DisplayServerMacOS` constructor, initializes the rendering context, unconditionally calls `_create_window()` at line 3888, then initializes the main RD with `MAIN_WINDOW_ID`, creates its screen, and selects `RendererCompositorRD` at lines 3921-3926.
+
+An offscreen runtime must branch before `_create_window()`. Creating a window and then hiding, ordering out, minimizing, or making it transparent does not meet the invariant.
+
+### CAMetalLayer, drawable acquisition, and presentation
+
+`SurfaceLayer` is the native path:
+
+- `drivers/metal/rendering_context_driver_metal.cpp:98`, `SurfaceLayer`, stores a `CA::MetalLayer`.
+- Its constructor configures `framebufferOnly`, opacity, pixel format, and device at lines 107-114.
+- `SurfaceLayer::resize()` at line 120 sets drawable size/count, display sync, EDR/color space, and the screen format.
+- `SurfaceLayer::acquire_next_frame_buffer()` at line 181 calls `layer->nextDrawable()` at line 192 and attaches the drawable texture to the driver framebuffer.
+- `SurfaceLayer::present()` at line 200 calls `presentDrawable*()` at lines 213-216.
+- The barrier-enabled path instead takes `Surface::next_drawable()` and later calls `MTL::Drawable::present*()`.
+
+The generic screen/swapchain path is:
+
+```text
+RenderingDevice::screen_create(window_id)
+  -> context->surface_get_from_window(window_id)
+  -> driver->swap_chain_create(surface)
+
+RendererCompositorRD::blit_render_targets_to_screen()
+  -> RenderingDevice::screen_prepare_for_drawing()
+       -> driver->swap_chain_acquire_framebuffer()
+       -> Frame::swap_chains_to_present.push_back()
+  -> RenderingDevice::draw_list_begin_for_screen()
+  -> final blit draw
+
+RendererCompositorRD::end_frame(p_present)
+  -> RenderingDevice::swap_buffers(p_present)
+  -> RenderingDevice::_end_frame()
+  -> RenderingDevice::_execute_frame(p_present)
+  -> driver->command_queue_execute_and_present(..., swapchains)
+  -> Metal Surface present/drawable path
+```
+
+Relevant source:
+
+- `servers/rendering/rendering_device.cpp:5360-5374`, `screen_create()`.
+- `servers/rendering/rendering_device.cpp:5377-5424`, `screen_prepare_for_drawing()`, acquires the framebuffer and appends the swapchain to `swap_chains_to_present` at line 5422.
+- `servers/rendering/rendering_device.cpp:5512-5543`, `draw_list_begin_for_screen()`, uses the surface size, swapchain render pass, and acquired framebuffer.
+- `servers/rendering/rendering_device.cpp:7868`, `swap_buffers()`.
+- `servers/rendering/rendering_device.cpp:8048`, `_begin_frame()`; line 8102, `_end_frame()`; line 8130, `execute_chained_cmds()`; line 8187, `_execute_frame()`.
+- `drivers/metal/rendering_device_driver_metal.cpp:896-1007` implements Metal swapchain creation, resize, acquisition, and destruction over a `RenderingContextDriverMetal::Surface`.
+- `drivers/metal/rendering_device_driver_metal3.cpp:196-295`, `_execute_and_present_barriers()`, obtains drawables at lines 254-265 and calls `Drawable::present*()` at lines 267-279.
+- `drivers/metal/rendering_device_driver_metal3.cpp:297-325`, `_execute_and_present()`, calls `Surface::present()` at lines 317-320.
+
+Calling `swap_buffers(false)` is not sufficient if a screen swapchain is still used. `_execute_frame()` only clears `swap_chains_to_present` when `frame_can_present` is true (`servers/rendering/rendering_device.cpp:8187-8211`). A later `screen_prepare_for_drawing()` detects an already-pending swapchain and directly calls `command_queue_execute_and_present()` at lines 5387-5395. True offscreen mode must not create or queue a swapchain in the first place.
+
+### The existing `GODOT_MTL_OFF_SCREEN` path is not true offscreen
+
+`drivers/metal/rendering_context_driver_metal.cpp:242-394` defines `SurfaceOffscreen`, selected by the `GODOT_MTL_OFF_SCREEN=1` environment variable at lines 396-403. It is unsuitable for this feature:
+
+- Its constructor still requires and configures a `CA::MetalLayer` (`SurfaceOffscreen::SurfaceOffscreen()`, lines 254-263).
+- It calls `layer->nextDrawable()` periodically at lines 346-355.
+- It calls `presentDrawable()` at lines 360-371.
+- Its residency set is obtained from the layer at lines 390-392.
+- It uses a fixed three-slot ring instead of `p_desired_framebuffer_count`.
+- Slot retirement is keyed from `rear`, not an immutable per-submission slot.
+- It retires a texture from an `addScheduledHandler`, which only means the command buffer was scheduled, not that GPU use completed.
+- Its private textures request only `MTL::TextureUsageRenderTarget`, use untracked hazards, and are not directly represented by an RD `RID` for ordinary readback.
+
+This environment variable must not become the public mode switch. The class should eventually be removed, or renamed as an experimental throttled presentation path if it has another intended use.
+
+## RenderingDevice and compute without a Surface
+
+### Surface-less RD initialization is already supported
+
+`RenderingDevice::initialize()` takes an optional main window. With `INVALID_WINDOW_ID`:
+
+- `main_surface` remains zero (`servers/rendering/rendering_device.cpp:8320-8330`).
+- Device selection accepts a graphics device without testing presentation support (`8351-8364`).
+- A graphics+compute main queue and transfer queue are created normally (`8391-8434`).
+- Frames, command buffers, fences, draw graph, staging resources, samplers, and capability state are initialized normally after line 8443.
+
+There are multiple in-tree proofs:
+
+- `DisplayServer::is_rendering_device_supported()` constructs a context and calls `rd->initialize(rcd)` with no surface at `servers/display/display_server.cpp:2092-2167`, especially lines 2146-2151.
+- `DisplayServer::can_create_rendering_device()` repeats that path at `servers/display/display_server.cpp:2174-2253`, especially lines 2228-2233.
+- `RenderingDevice::create_local_device()` calls `initialize(context)` with no window at `servers/rendering/rendering_device.cpp:9026-9033`.
+- Betsy creates a Metal context and surface-less RD at `modules/betsy/image_compress_betsy.cpp:95-129`, dispatches compute work at lines 639-819, and reads the result at line 832.
+- The RD lightmapper similarly initializes without a surface at `modules/lightmapper_rd/lightmapper_rd.cpp:1181-1205`, dispatches compute throughout the file, and uses `texture_get_data()` for results.
+
+`DisplayServer::can_create_rendering_device()` explicitly rejects a display server named `headless` at `servers/display/display_server.cpp:2174-2177`. The new mode should have its own identity and must not masquerade as the headless display server.
+
+### Main-device semantics are incorrectly coupled to a display Surface
+
+A naïve call to `RenderingDevice::initialize(context)` is not enough for the main renderer:
+
+- `is_main_instance` is currently `(singleton == this) && (p_main_window != INVALID_WINDOW_ID)` at `servers/rendering/rendering_device.cpp:8325`.
+- Without a main surface, `frame_count` is forced to one at lines 8366-8369 instead of using the configured frame queue.
+- Device/header reporting and main pipeline-cache setup are guarded by `is_main_instance` at lines 8378 and 8581.
+- `submit()` and `sync()` reject main instances at lines 7884-7904, so changing this flag also changes public behavior, not just logging.
+
+The implementation must separate these concepts:
+
+1. singleton/main renderer role;
+2. whether a native present surface exists;
+3. frame queue depth;
+4. whether explicit local-device `submit()`/`sync()` is allowed.
+
+An initialization options structure is preferable to another boolean. For example, a main offscreen RD should be a main renderer with the normal configured frame queue, no present surface, and normal main-device API semantics.
+
+### Compute is independent of Surface and presentation
+
+The Metal compute path has no reference to `Surface`, swapchain, layer, or drawable:
+
+- `drivers/metal/rendering_device_driver_metal.cpp:2191-2268` binds compute pipelines and uniform sets, dispatches, and creates the `MTLComputePipelineState`.
+- `drivers/metal/metal3_objects.cpp:1378-1497` creates a `MTLComputeCommandEncoder`, binds resources, and calls `dispatchThreadgroups()`.
+- `drivers/metal/rendering_device_driver_metal.cpp:849-859`, `command_queue_family_get()`, can return compute and transfer queue families without a surface.
+- GPU particles use the same main RD compute-list API in `servers/rendering/renderer_rd/storage_rd/particles_storage.cpp:1207-1233` and other dispatch sites in that file.
+
+Therefore compute should work unchanged once the main surface assumption is removed. It still needs a runtime test because initialization support alone does not prove command submission and readback in the new main-device role.
+
+## Forward+ viewport dependencies
+
+### Scene rendering is already offscreen
+
+Every RD viewport owns an ordinary render target:
+
+- `RendererViewport::viewport_initialize()` creates it at `servers/rendering/renderer_viewport.cpp:991-997`.
+- `_configure_3d_render_buffers()` configures scene buffers from the render target and viewport sizes at `servers/rendering/renderer_viewport.cpp:136-301`.
+- `_draw_3d()` calls `RSG::scene->render_camera()` with those render buffers at lines 305-335.
+- `_draw_viewport()` renders the normal 3D and 2D paths into that target.
+- `RendererViewport::Viewport::viewport_to_screen` defaults to `INVALID_WINDOW_ID` in `servers/rendering/renderer_viewport.h:83` and is only a final-output attachment.
+
+The render target is a regular readback-capable RD texture. `TextureStorage::_update_render_target()` creates it at `servers/rendering/renderer_rd/storage_rd/texture_storage.cpp:4263-4379`. `render_target_get_color_usage_bits()` includes `TEXTURE_USAGE_CAN_COPY_FROM_BIT` for the non-MSAA resolve texture at lines 5293-5299. SDR uses `R8G8B8A8_UNORM`; HDR uses `R16G16B16A16_SFLOAT` at lines 5285-5290.
+
+`RenderingDevice::texture_get_data()` implements synchronous copy/readback at `servers/rendering/rendering_device.cpp:2673-2789`; the ordinary texture API reaches it through `TextureStorage::texture_2d_get()` at `servers/rendering/renderer_rd/storage_rd/texture_storage.cpp:1882-1893`. `ViewportTexture::get_image()` calls the RenderingServer texture path at `scene/main/viewport.cpp:197-203`.
+
+The movie writer is another useful precedent: `MovieWriter::add_frame()` finds the viewport attached to `MAIN_WINDOW_ID` and reads its render-target texture at `servers/movie_writer/movie_writer.cpp:186-203`. It proves ordinary main viewport capture, but it captures before the final screen blit and relies on a logical screen attachment.
+
+### Visibility and logical attachment must be preserved
+
+`RendererViewport::draw_viewports()` determines visibility at `servers/rendering/renderer_viewport.cpp:782-985`:
+
+- A nonempty `viewport_to_screen_rect` initially marks a viewport visible at line 827.
+- `VIEWPORT_UPDATE_ALWAYS`, `VIEWPORT_UPDATE_ONCE`, or a used render target can also mark it visible at lines 835-847.
+- Size must be greater than one pixel in both dimensions at line 851.
+- Rendering occurs at lines 925-929.
+- A final blit is queued only when `viewport_to_screen != INVALID_WINDOW_ID` at lines 931-951.
+- Collected blits execute only when `p_swap_buffers` is true at lines 979-984.
+
+The root `Window` assumes `MAIN_WINDOW_ID`, obtains its size/focus state from the DisplayServer, and uses `VIEWPORT_UPDATE_WHEN_VISIBLE` (`scene/main/window.cpp:1679-1705`). `_update_viewport_size()` allocates the viewport only when it is visible and has a valid logical window or embedder, then attaches it to that window at `scene/main/window.cpp:1302-1435`.
+
+Consequently, the offscreen display implementation should retain a logical `MAIN_WINDOW_ID` record with deterministic size and visible semantics even though there is no native object. Detaching the root viewport and relying on accidental render-target use is fragile.
+
+### The final blit is part of output parity
+
+`RendererCompositorRD::blit_render_targets_to_screen()` at `servers/rendering/renderer_rd/renderer_compositor_rd.cpp:42-121`:
+
+1. prepares the screen framebuffer;
+2. chooses a pipeline for its format;
+3. samples the viewport render target;
+4. applies source/destination rectangles, rotation, lens mode, color-space metadata, HDR scaling, and optional debanding;
+5. draws into the screen framebuffer.
+
+The shader performs final linear/sRGB conversion and deterministic screen-space dither at `servers/rendering/renderer_rd/shaders/blit.glsl:88-190`. Native SDR Metal output is `B8G8R8A8_UNORM` with `COLOR_SPACE_REC709_NONLINEAR_SRGB`, while HDR is `R16G16B16A16_SFLOAT` with `COLOR_SPACE_REC709_LINEAR` (`SurfaceLayer::resize()`, `drivers/metal/rendering_context_driver_metal.cpp:156-175`).
+
+Reading only the viewport texture is useful, but it is not always byte-equivalent to the final window output. Offscreen parity should therefore retain this final blit and make its destination readable.
+
+## Comparison with existing screen-less paths
+
+| Existing path | Real GPU/RD | Scene Forward+ | Final blit parity | Native window-free | Reusable conclusion |
+| --- | --- | --- | --- | --- | --- |
+| `DisplayServerHeadless` | No normal renderer | No | No | Yes | Explicitly disallowed and rejected by `can_create_rendering_device()` |
+| Local RD (`create_local_device`, Betsy, Lightmapper) | Yes | Not a main scene renderer | N/A | Yes | Proves Metal/RD/compute/readback need no Surface |
+| Viewport/SubViewport render target | Yes | Yes | Before final screen blit | Yes when used independently | Reuse normal render-target and readback machinery |
+| MovieWriter capture | Yes | Yes | Before final screen blit | No, currently attached to main screen | Reuse logical viewport lookup/capture pattern |
+| Web `OFFSCREEN_FRAMEBUFFER` | GL/Emscripten-specific | Different backend | Different | Platform-specific | Not a Metal/RD seam |
+| Metal `GODOT_MTL_OFF_SCREEN` | Yes | Yes | Sometimes | **No** | Do not use; it still creates/uses/presents a drawable |
+
+There is no existing generic RD main-output abstraction that is both screen-less and retains the final compositor blit. That is the missing seam.
+
+## Recommended target architecture
+
+### 1. Explicit macOS GPU-offscreen runtime mode
+
+Add a dedicated mode/CLI option, tentatively `--gpu-offscreen` or `--offscreen`, with these rules:
+
+- macOS only;
+- requires rendering method `gl_compatibility` to be absent and rendering driver `metal` to succeed;
+- does not select `OS_MacOS_Headless` or `DisplayServerHeadless`;
+- does not silently fall back to dummy, OpenGL, Vulkan, or a native window;
+- does not call `DisplayServerMacOS::_create_window()` for the main window or subwindows;
+- reports a clear error on unsupported Intel Macs. Current macOS code switches Metal to Vulkan on `__x86_64__` at `platform/macos/display_server_macos.mm:3791-3801`; strict Metal offscreen mode should fail instead.
+
+The logical display backend still needs enough `DisplayServer` behavior for `Window` and viewport sizing: a `MAIN_WINDOW_ID`, size, content scale, visibility, and deterministic focus/input defaults. Those records must contain no Objective-C window/view/layer pointers.
+
+### 2. Initialize a main RenderingDevice without a present Surface
+
+Refactor `RenderingDevice::initialize()` so main-renderer role is not inferred from `p_main_window != INVALID_WINDOW_ID`. A structured configuration should specify:
+
+- main renderer versus local device;
+- optional present surface/window;
+- frame queue count policy;
+- explicit-submit API policy;
+- pipeline-cache/header behavior.
+
+For GPU offscreen mode:
+
+- call `RenderingContextDriverMetal::initialize()` normally;
+- do **not** call `RenderingContextDriver::window_create()`;
+- initialize the singleton RD as a main renderer with no main surface;
+- use the normal configured frame queue, not the local-device one-frame default;
+- create `RendererCompositorRD`/Forward+ normally.
+
+### 3. Add an RD texture-backed offscreen screen/output
+
+Generalize the internal `screen_*` implementation in `servers/rendering/rendering_device.{h,cpp}` from two maps of swapchain IDs/framebuffers into a screen output record with two kinds:
+
+```text
+NativePresentOutput
+  SurfaceID + SwapChainID + driver framebuffer
+
+TextureOffscreenOutput
+  logical size + format + color-space/HDR metadata
+  one normal RD texture/framebuffer slot per queued frame
+  latest submitted/completed slot
+```
+
+Add an internal or public engine method such as `screen_create_offscreen(window_id, size, format, color_space, metadata)`. The name is illustrative; the API should describe an output, not pretend an OS display surface exists.
+
+For `TextureOffscreenOutput`:
+
+- allocate ordinary RD textures with `COLOR_ATTACHMENT`, `CAN_COPY_FROM`, and any sampling/copy usages required by the readback API;
+- use `B8G8R8A8_UNORM` plus nonlinear Rec.709/sRGB metadata for normal SDR parity;
+- use `R16G16B16A16_SFLOAT` plus linear Rec.709 and explicit luminance metadata for opt-in HDR;
+- create normal RD framebuffer RIDs;
+- select the current frame's slot in `screen_prepare_for_drawing()`;
+- branch `draw_list_begin_for_screen()` to the ordinary RID framebuffer path;
+- do not create a context `SurfaceID`, driver `SwapChainID`, or `CAMetalLayer`;
+- do not append anything to `Frame::swap_chains_to_present`;
+- expose the most recently completed texture RID and an Image/readback helper.
+
+The existing compositor can then continue calling `screen_prepare_for_drawing()`, `screen_get_framebuffer_format()`, `screen_get_color_space()`, and `draw_list_begin_for_screen()` unchanged. `RenderingServerDefault::_draw()` must continue receiving `p_swap_buffers=true`: at `servers/rendering/rendering_server_default.cpp:76-115`, that value controls both viewport final blits and RD presentation. In offscreen mode it means "produce the final output"; the empty present list guarantees only command submission occurs.
+
+`RendererCompositorRD` currently obtains HDR luminance values directly from the context driver's window Surface (`renderer_compositor_rd.cpp:54-58` and `255-259`). Move those queries behind RD screen-output getters so native outputs delegate to the Surface and offscreen outputs return their stored metadata. This also prevents division by zero for linear HDR offscreen output.
+
+### 4. Define slot completion and readback precisely
+
+The texture-ring state machine must be:
+
+```text
+available -> recording -> submitted -> GPU completed/readable -> available
+```
+
+Use ordinary RD resource tracking and the per-frame fence already waited by `_begin_frame()` before a slot is reused. Do not use `MTLCommandBuffer.addScheduledHandler` as a completion signal. A synchronous image request may call the existing `texture_get_data()` path, which flushes and stalls all frames. A throughput-oriented API should use `texture_get_data_async()` and retain the source slot until its callback/completion.
+
+On resize, flush/stall all frames before replacing output textures and framebuffers, then invalidate previously returned transient texture handles. A stable public texture resource may instead proxy the latest completed slot.
+
+### 5. Keep native Metal presentation unchanged
+
+Normal window mode should keep `SurfaceLayer`, Metal swapchains, and drawable presentation. The offscreen mode should not enter that code at all. Avoid adding null-layer behavior to `SurfaceLayer`, because that makes violations difficult to detect and leaves drawable-specific assumptions throughout the path.
+
+## Alternatives considered
+
+### No screen/output; capture only the root viewport
+
+This is the smallest vertical slice and is useful for proving Forward+ and compute. Initialize RD without a surface, force the root viewport visible, skip compositor screen blits, submit with no present, and read the root viewport texture.
+
+It is not the final architecture because:
+
+- it loses final color conversion/debanding/content-scale output;
+- `p_swap_buffers=false` suppresses the compositor blit itself;
+- current main-instance/frame-count semantics become local-device semantics;
+- MovieWriter and root-window attachment assumptions need special cases;
+- parity can only be claimed at the pre-blit viewport texture.
+
+### Repair Metal `SurfaceOffscreen` into a layerless texture swapchain
+
+This is superficially small and keeps `screen_*` call sites. A correct version would remove the layer, allocate texture slots, distinguish submission/retirement from native presentation in both Metal barrier paths, handle null/no residency sets, and expose completed textures for RD readback.
+
+It is not recommended as the primary seam because:
+
+- it models a non-presentable texture target as a display Surface and swapchain;
+- driver-owned raw `MTLTexture` objects are outside ordinary RID lifetime/hazard tracking;
+- exposing them requires careful external-texture ownership or an extra copy;
+- both `_execute_and_present()` implementations must be changed despite no presentation being desired;
+- the current API name and pending-swapchain behavior make accidental native presentation easier.
+
+It may be a fallback if minimizing generic RD changes is valued over maintainability, but it must still have explicit `requires_native_present`/`frame_submitted` semantics and completion-based slot retirement.
+
+### Compositor-specific final texture target
+
+The compositor could directly own a final-output texture and refactor the final blit helper to draw either to screen or that texture. This avoids changes to RD screens but duplicates logical output size, color metadata, lifecycle, and root-viewport attachment behavior at the compositor layer. An RD offscreen output record centralizes those concerns and keeps the current compositor call graph.
+
+## Readback contract
+
+Two outputs should be documented separately:
+
+1. **Viewport render result**: the existing `ViewportTexture`, before the final compositor blit. It is already readable and useful for render pipelines that want linear/HDR scene data.
+2. **Final offscreen output**: the texture-backed screen result, after final scaling/color conversion/debanding. This is the parity target for normal windowed Metal rendering immediately before native presentation.
+
+The final output API should report width, height, RD data format, color space, and frame sequence number. For SDR, raw bytes are BGRA if the target matches `B8G8R8A8_UNORM`; an Image/save helper must normalize channel order explicitly. It must also state whether alpha is meaningful. Display ICC/ColorSync processing performed after the Metal layer is outside this contract and must not be included in parity comparisons.
+
+## Validation plan and measurable gates
+
+### Build and boot probes
+
+1. Build the macOS Metal target with validation enabled.
+2. Run a normal project with the explicit offscreen flag and a fixed output size such as 640x360.
+3. Assert throughout process lifetime:
+   - `DisplayServerMacOS::_create_window()` was never called;
+   - `NSApp.windows.count == 0`;
+   - a PID-filtered `CGWindowListCopyWindowInfo` query finds no application window;
+   - `RenderingContextDriverMetal::surface_create()` and `SurfaceLayer` construction counts are zero;
+   - `CAMetalLayer::nextDrawable`, `Surface::present`, `presentDrawable*`, and `Drawable::present*` counters are zero;
+   - `RenderingDeviceDriverMetal::command_queue_execute_and_present()` receives no swapchains (preferably is not called).
+4. Assert the normal windowed mode still creates one main window/layer and presents.
+
+### Real GPU and RenderingDevice gate
+
+Log/assert:
+
+- `RenderingServer.get_rendering_device()` is non-null;
+- API name is Metal and rendering method is Forward+;
+- device vendor/name match the real Apple GPU record;
+- native logical-device and command-queue handles from `get_resource_native_handle()` are nonzero;
+- no dummy/OpenGL/Vulkan fallback occurred.
+
+### Compute gate
+
+Use a deterministic compute shader that transforms a storage buffer, for example `out[i] = in[i] * 3 + 7`. Dispatch through the main `RenderingDevice`, read back, and require exact expected bytes. Repeat on a local RD as a control, with barrier mode enabled and disabled where supported.
+
+### Forward+ and output gate
+
+Use a deterministic scene containing:
+
+- opaque and transparent meshes;
+- a custom spatial shader;
+- GPU particles with a fixed seed and fixed simulation step;
+- lights and shadows;
+- WorldEnvironment tonemapping/glow/post-processing;
+- a 2D overlay and content-scaling/letterbox case.
+
+After fixed warm-up and simulation frame counts, read both the root viewport texture and final offscreen output and save them. Validate format, dimensions, and nonempty/non-clear content.
+
+For parity, capture the normal windowed Metal result at the same **pre-present final framebuffer boundary**, not with a macOS screenshot after ColorSync. A test hook can mirror the normal final blit into the same kind of RD texture. Initial gates on the same GPU should be:
+
+- exact hashes for clear/solid/gradient and compute fixtures;
+- for a non-temporal deterministic scene, maximum SDR channel error no greater than 1/255, mean error no greater than 0.1/255, and SSIM at least 0.9999;
+- separately report HDR float error and avoid quantizing it to SDR for comparison.
+
+Temporal effects, particle timing, exposure, and random seeds must be fixed before interpreting image differences.
+
+### Lifetime, resize, and concurrency gates
+
+- Run at least 1,000 frames without slot exhaustion, validation errors, or increasing live texture count.
+- Resize the logical output between fixed sizes only after the expected stall; verify the first completed frame at each size.
+- Run 4 and then 8 independent offscreen processes for several hundred frames. Every process must report the correct GPU, produce its expected hash, create zero windows/layers/drawables, and record zero present calls.
+- Verify no process activates the app, steals focus, changes Spaces, or introduces display/vsync coupling.
+- Use unique output filenames and observe GPU-memory pressure/failure reporting under concurrent load.
+
+## Risks and required mitigations
+
+| Area | Risk | Mitigation |
+| --- | --- | --- |
+| Main RD semantics | `is_main_instance`, frame count, reporting, cache, and submit policy are coupled to a present window. | Introduce explicit initialization roles/options before building the output path. |
+| Final blit control | `p_swap_buffers` currently means both "run final blits" and "present". Passing false silently removes required output work. | Keep it true for offscreen output; distinguish native-present work by output kind/present-list contents. |
+| Pending swapchains | Acquiring a swapchain and later using `swap_buffers(false)` can trigger presentation on a subsequent prepare. | Create no Surface or swapchain in offscreen mode. Add zero-present assertions. |
+| GPU lifetime | Reusing a slot after scheduling but before completion can corrupt frames/readback. | Ordinary RID tracking plus frame fences/completion; never use `addScheduledHandler` as retirement. |
+| Async readback | The "latest" slot may still be in flight; a resize may invalidate it. | Expose submitted/completed sequence IDs and retain slots through callback completion. |
+| Resize | Textures/framebuffers can be destroyed while referenced by queued command buffers. | Flush/stall before reallocation and invalidate or proxy returned handles. |
+| Root viewport | `VIEWPORT_UPDATE_WHEN_VISIBLE` can skip a detached root viewport, and sizes <=1 are culled. | Retain logical `MAIN_WINDOW_ID`, visible attachment, and deterministic dimensions >1. |
+| SDR parity | Root RT is RGBA linear/scene-oriented while native output is BGRA nonlinear; final dither changes bytes. | Retain the existing final blit into a BGRA nonlinear offscreen target. |
+| HDR | A layer normally supplies EDR/color-space/luminance behavior; Surface-less getters return zeros. | Store explicit output metadata and route compositor queries through RD output getters. Default to documented SDR. |
+| Alpha | Native layer opacity and framebuffer alpha semantics may differ from a readable texture. | Define opaque versus transparent output explicitly and test alpha. |
+| Display color management | ICC/ColorSync is outside the GPU texture and cannot be reproduced without a display. | Define parity at the pre-present Metal framebuffer boundary. |
+| Metal barrier mode | Layer residency sets are assumed by swapchain creation. | RD texture output avoids layer residency entirely; test both barrier modes. |
+| Intel Macs | Current code silently falls back from Metal to Vulkan. | Strict mode should fail with a clear Metal-unavailable error. |
+| Device failure | `CreateSystemDefaultDevice()` is currently unchecked. | Add a null check and an actionable initialization error. |
+| Multi-process caches | Pipeline cache is written directly with `FileAccess::WRITE` at `servers/rendering/rendering_device.cpp:8661-8676`; shader cache writes directly at `servers/rendering/renderer_rd/shader_rd.cpp:692-699`. Concurrent processes sharing `user://` can truncate/race. | Use per-process cache paths for tests, or implement locking plus temp-file/atomic replacement before claiming robust shared-cache concurrency. |
+| GPU pressure | Many processes multiply render-target rings, shader resources, and queues. | Bound output queue depth, expose allocation failure, and stress under memory pressure. |
+| Determinism | TAA, temporal upscalers, auto exposure, particles, clocks, and random seeds change results. | Fixed timestep/seeds/warm-up and separate deterministic parity fixtures. |
+
+## Suggested implementation and commit order
+
+Each step should compile and have an independently testable assertion before the next step:
+
+1. **Instrumentation and negative-path tests**: add counters/assertions for window, layer, drawable, and present calls; add a deterministic compute fixture and a root-viewport readback fixture.
+2. **Explicit runtime mode and logical display state**: parse the macOS-only flag, provide `MAIN_WINDOW_ID`/size semantics, and prove zero `NSWindow` creation before initializing rendering.
+3. **Main RD initialization refactor**: separate main role, optional surface, frame queue depth, and explicit-submit policy; initialize real Metal RD without `window_create()` and pass compute/readback.
+4. **RD texture-backed offscreen output**: add the output record, per-frame texture/framebuffer RIDs, size/format/color metadata, and screen-method branches; assert the present list remains empty.
+5. **Final compositor and readback integration**: route HDR metadata through RD output getters, retain the normal final blit, expose completed output texture/Image, and pass SDR parity tests.
+6. **Forward+ feature fixture**: add shaders, particles, post-processing, resize, and deterministic windowed/offscreen comparison.
+7. **Concurrency and cache hardening**: run multiple processes, fix cache races or isolate caches, and stress texture-ring lifetime.
+8. **Cleanup**: remove or clearly quarantine `GODOT_MTL_OFF_SCREEN`, document the public mode and output contract, then run full normal-window regressions.
+
+This order deliberately proves the independent Metal/RD and renderer assumptions before introducing the final-output abstraction, and keeps native presentation changes out of the critical path.
