@@ -59,6 +59,16 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 	int wait_for_debugger = 0; // wait 5 second by default
 	bool is_embedded = false;
 	bool is_headless = false;
+	bool is_gpu_offscreen = false;
+	bool has_explicit_headless = false;
+	bool has_other_display_driver = false;
+	bool has_editor_request = false;
+	bool has_project_manager_request = false;
+	bool has_parent_window_request = false;
+	const char *requested_rendering_driver = nullptr;
+	const char *requested_rendering_method = nullptr;
+	const char *requested_xr_mode = nullptr;
+	bool parsing_engine_arguments = true;
 
 	for (int i = 0; i < argc; i++) {
 		if (strcmp("-NSDocumentRevisionsDebugMode", argv[i]) == 0) {
@@ -75,28 +85,97 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 			continue;
 		}
 
-		if (strcmp("--embedded", argv[i]) == 0) {
-			is_embedded = true;
-		}
-		for (size_t j = 0; j < std::size(OS_MacOS::headless_args); j++) {
-			if (strcmp(OS_MacOS::headless_args[j], argv[i]) == 0) {
-				is_headless = true;
-				break;
+		if (parsing_engine_arguments) {
+			if (strcmp(OS_MacOS::gpu_offscreen_arg, argv[i]) == 0) {
+				is_gpu_offscreen = true;
+			} else if (strcmp("--headless", argv[i]) == 0) {
+				has_explicit_headless = true;
+			} else if (strcmp("--embedded", argv[i]) == 0) {
+				is_embedded = true;
+			} else if (strcmp("-e", argv[i]) == 0 || strcmp("--editor", argv[i]) == 0) {
+				has_editor_request = true;
+			} else if (strcmp("-p", argv[i]) == 0 || strcmp("--project-manager", argv[i]) == 0) {
+				has_project_manager_request = true;
+			} else if (strcmp("--wid", argv[i]) == 0) {
+				has_parent_window_request = true;
 			}
-		}
 
-		if (i < argc - 1 && strcmp("--display-driver", argv[i]) == 0 && strcmp("headless", argv[i + 1]) == 0) {
-			is_headless = true;
+			for (size_t j = 0; j < std::size(OS_MacOS::headless_args); j++) {
+				if (strcmp(OS_MacOS::headless_args[j], argv[i]) == 0) {
+					is_headless = true;
+					break;
+				}
+			}
+
+			if (i < argc - 1 && strcmp("--display-driver", argv[i]) == 0) {
+				if (strcmp(OS_MacOS::gpu_offscreen_display_driver, argv[i + 1]) == 0) {
+					is_gpu_offscreen = true;
+				} else if (strcmp("headless", argv[i + 1]) == 0) {
+					is_headless = true;
+					has_explicit_headless = true;
+				} else if (strcmp("embedded", argv[i + 1]) == 0) {
+					is_embedded = true;
+				} else {
+					has_other_display_driver = true;
+				}
+			} else if (i < argc - 1 && strcmp("--rendering-driver", argv[i]) == 0) {
+				requested_rendering_driver = argv[i + 1];
+			} else if (i < argc - 1 && strcmp("--rendering-method", argv[i]) == 0) {
+				requested_rendering_method = argv[i + 1];
+			} else if (i < argc - 1 && strcmp("--xr-mode", argv[i]) == 0) {
+				requested_xr_mode = argv[i + 1];
+			}
+
+			if (strcmp("--", argv[i]) == 0 || strcmp("++", argv[i]) == 0) {
+				parsing_engine_arguments = false;
+			}
 		}
 
 		args.ptr()[argsc] = argv[i];
 		argsc++;
 	}
 
+	if (is_gpu_offscreen) {
+		const char *conflict = nullptr;
+		if (has_explicit_headless) {
+			conflict = "headless mode";
+		} else if (is_embedded) {
+			conflict = "embedded mode";
+		} else if (has_other_display_driver) {
+			conflict = "another display driver";
+		} else if (has_editor_request) {
+			conflict = "editor mode";
+		} else if (has_project_manager_request) {
+			conflict = "project manager mode";
+		} else if (has_parent_window_request) {
+			conflict = "an embedded parent window";
+		} else if (requested_rendering_driver && strcmp("metal", requested_rendering_driver) != 0) {
+			conflict = "a non-Metal rendering driver";
+		} else if (requested_rendering_method && strcmp("forward_plus", requested_rendering_method) != 0) {
+			conflict = "a rendering method other than Forward+";
+		} else if (requested_xr_mode && strcmp("off", requested_xr_mode) != 0) {
+			conflict = "XR";
+		}
+
+		if (conflict) {
+			fprintf(stderr, "ERROR: macOS GPU offscreen mode cannot be combined with %s.\n", conflict);
+			godot_cleanup_profiler();
+			return EXIT_FAILURE;
+		}
+
+#if !defined(METAL_ENABLED) || !defined(RD_ENABLED)
+		fprintf(stderr, "ERROR: macOS GPU offscreen mode requires a build with Metal and RenderingDevice enabled.\n");
+		godot_cleanup_profiler();
+		return EXIT_FAILURE;
+#endif
+	}
+
 	uint32_t remaining_args = argsc - 1;
 
 	OS_MacOS *os = nullptr;
-	if (is_embedded) {
+	if (is_gpu_offscreen) {
+		os = memnew(OS_MacOS_Offscreen(args[0], remaining_args, remaining_args > 0 ? &args[1] : nullptr));
+	} else if (is_embedded) {
 #ifdef TOOLS_ENABLED
 		os = memnew(OS_MacOS_Embedded(args[0], remaining_args, remaining_args > 0 ? &args[1] : nullptr));
 #else
@@ -120,8 +199,9 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 	}
 #endif
 
-	if (is_embedded) {
-		// No dock icon for the embedded process, as it is hosted in the Godot editor.
+	if (is_embedded || is_gpu_offscreen) {
+		// Embedded and GPU offscreen processes must not claim a Dock icon, focus,
+		// or a foreground application lifecycle.
 		ProcessSerialNumber psn = { 0, kCurrentProcess };
 		(void)TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
 	}

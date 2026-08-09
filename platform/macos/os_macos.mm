@@ -873,6 +873,18 @@ Error OS_MacOS::create_process(const String &p_path, const List<String> &p_argum
 }
 
 Error OS_MacOS::create_instance(const List<String> &p_arguments, ProcessID *r_child_id) {
+	// GPU offscreen instances must be launched directly. LaunchServices expects
+	// an application lifecycle and would route the child through NSApplication.
+	for (const List<String>::Element *E = p_arguments.front(); E; E = E->next()) {
+		if (E->get() == "--" || E->get() == "++") {
+			break;
+		}
+		if (E->get() == gpu_offscreen_arg ||
+				(E->get() == "--display-driver" && E->next() && E->next()->get() == gpu_offscreen_display_driver)) {
+			return OS_Unix::create_process(get_executable_path(), p_arguments, r_child_id, false);
+		}
+	}
+
 	// Do not run headless instance as app bundle, since it will never send `applicationDidFinishLaunching` and register as failed start after timeout.
 	for (size_t i = 0; i < std::size(OS_MacOS::headless_args); i++) {
 		if (p_arguments.find(String(OS_MacOS::headless_args[i]))) {
@@ -1061,7 +1073,7 @@ OS::PreferredTextureFormat OS_MacOS::get_preferred_texture_format() const {
 	return PREFERRED_TEXTURE_FORMAT_S3TC_BPTC;
 }
 
-OS_MacOS::OS_MacOS(const char *p_execpath, int p_argc, char **p_argv) {
+OS_MacOS::OS_MacOS(const char *p_execpath, int p_argc, char **p_argv, bool p_register_macos_display_driver) {
 	execpath = p_execpath;
 	argc = p_argc;
 	argv = p_argv;
@@ -1091,7 +1103,9 @@ OS_MacOS::OS_MacOS(const char *p_execpath, int p_argc, char **p_argv) {
 	AudioDriverManager::add_driver(&audio_driver);
 #endif
 
-	DisplayServerMacOS::register_macos_driver();
+	if (p_register_macos_display_driver) {
+		DisplayServerMacOS::register_macos_driver();
+	}
 }
 
 // MARK: - OS_MacOS_NSApp
@@ -1224,7 +1238,7 @@ OS_MacOS_NSApp::OS_MacOS_NSApp(const char *p_execpath, int p_argc, char **p_argv
 
 // MARK: - OS_MacOS_Headless
 
-void OS_MacOS_Headless::run() {
+void OS_MacOS::run_main_loop() {
 	CFRunLoopGetCurrent();
 
 	@autoreleasepool {
@@ -1271,8 +1285,36 @@ void OS_MacOS_Headless::run() {
 	Main::cleanup();
 }
 
+void OS_MacOS_Headless::run() {
+	run_main_loop();
+}
+
 OS_MacOS_Headless::OS_MacOS_Headless(const char *p_execpath, int p_argc, char **p_argv) :
 		OS_MacOS(p_execpath, p_argc, p_argv) {
+}
+
+// MARK: - OS_MacOS_Offscreen
+
+void OS_MacOS_Offscreen::alert(const String &p_alert, const String &p_title) {
+	// Calling OS_MacOS::alert() would construct NSAlert and NSApplication.
+	OS::alert(p_alert, p_title);
+}
+
+Error OS_MacOS_Offscreen::create_instance(const List<String> &p_arguments, ProcessID *r_child_id) {
+	// Never use LaunchServices from a strict offscreen process, even if a caller
+	// accidentally omits the mode argument from a restart or child invocation.
+	return OS_Unix::create_process(get_executable_path(), p_arguments, r_child_id, false);
+}
+
+void OS_MacOS_Offscreen::run() {
+	run_main_loop();
+}
+
+OS_MacOS_Offscreen::OS_MacOS_Offscreen(const char *p_execpath, int p_argc, char **p_argv) :
+		OS_MacOS(p_execpath, p_argc, p_argv, false) {
+	// The macos-offscreen DisplayServer is registered by its implementation
+	// package. Keeping the regular macos driver unregistered is the fail-closed
+	// boundary that prevents fallback from creating an NSWindow.
 }
 
 // MARK: - OS_MacOS_Embedded

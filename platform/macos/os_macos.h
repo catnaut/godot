@@ -79,7 +79,12 @@ protected:
 	virtual void set_main_loop(MainLoop *p_main_loop) override;
 	virtual void delete_main_loop() override;
 
+	void run_main_loop();
+
 public:
+	static inline constexpr const char *gpu_offscreen_arg = "--gpu-offscreen";
+	static inline constexpr const char *gpu_offscreen_display_driver = "macos-offscreen";
+
 	static inline const char *headless_args[] = {
 		"--headless",
 		"-h",
@@ -178,7 +183,7 @@ public:
 		}
 	}
 
-	OS_MacOS(const char *p_execpath, int p_argc, char **p_argv);
+	OS_MacOS(const char *p_execpath, int p_argc, char **p_argv, bool p_register_macos_display_driver = true);
 };
 
 class OS_MacOS_NSApp : public OS_MacOS {
@@ -206,6 +211,15 @@ public:
 	virtual void run() override;
 
 	OS_MacOS_Headless(const char *p_execpath, int p_argc, char **p_argv);
+};
+
+class OS_MacOS_Offscreen : public OS_MacOS {
+public:
+	virtual void alert(const String &p_alert, const String &p_title = "ALERT!") override;
+	virtual Error create_instance(const List<String> &p_arguments, ProcessID *r_child_id = nullptr) override;
+	virtual void run() override;
+
+	OS_MacOS_Offscreen(const char *p_execpath, int p_argc, char **p_argv);
 };
 
 #ifdef TOOLS_ENABLED

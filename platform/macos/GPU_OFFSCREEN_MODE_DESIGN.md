@@ -1,7 +1,8 @@
 # macOS GPU Offscreen Mode: startup, Metal, and RenderingDevice design
 
-Status: proposed implementation plan; no implementation is included in this
-change.
+Status: staged implementation. The explicit startup/OS contract is implemented
+independently from the DisplayServer and RenderingDevice output packages so
+each boundary can be compiled and validated before GPU rendering is enabled.
 
 Audited revision: Godot `4.7.1-stable` (`a13da4f`).
 
@@ -19,11 +20,12 @@ The public spelling is `--gpu-offscreen`; the internal `DisplayServer` name is
 startup path. A project setting cannot select the mode because the macOS OS
 implementation is chosen before project settings are loaded.
 
-The first implementation scope is arm64 macOS, Metal, ordinary project
-execution, Forward+, and SDR output. Editor/project-manager entry, OpenGL, XR
-and additional outputs, x86 macOS, and HDR display emulation must fail clearly
-before a regular display driver can be tried. They can be added deliberately
-after the core mode is proven.
+The first validation scope is arm64 macOS, Metal, ordinary project execution,
+Forward+, and SDR output. Editor/project-manager entry, OpenGL, XR, additional
+outputs, and HDR display emulation must fail clearly before a regular display
+driver can be tried. Intel macOS is not yet validated, but selection must be
+capability-based: it may fail only when Metal or RenderingDevice initialization
+is actually unavailable, never solely because of an architecture macro.
 
 The implementation must preserve these invariants:
 
@@ -401,8 +403,10 @@ Add `OS_MacOS_Offscreen`, selected by the preliminary parser in
 Explicit offscreen creation in `Main::setup2()` is fail-closed: it cannot try a
 different registered DisplayServer after factory or Metal initialization
 failure. Current macOS code switches Metal to Vulkan on `__x86_64__` at
-`platform/macos/display_server_macos.mm:3791-3801`; the first strict Metal mode
-must instead return a clear unsupported error.
+`platform/macos/display_server_macos.mm:3791-3801`; the strict mode must never
+take that fallback. Intel remains unvalidated and should report a clear
+capability error only if its dedicated Metal/RenderingDevice initialization
+actually fails.
 
 ### 2. Provide logical display state without native UI
 
@@ -674,12 +678,12 @@ Temporal effects, particle timing, exposure, and random seeds must be fixed befo
 | Alpha | Native layer opacity and framebuffer alpha semantics may differ from a readable texture. | Define opaque versus transparent output explicitly and test alpha. |
 | Display color management | ICC/ColorSync is outside the GPU texture and cannot be reproduced without a display. | Define parity at the pre-present Metal framebuffer boundary. |
 | Metal barrier mode | Layer residency sets are assumed by swapchain creation. | RD texture output avoids layer residency entirely; test both barrier modes. |
-| Intel Macs | Current code silently falls back from Metal to Vulkan. | Strict mode should fail with a clear Metal-unavailable error. |
+| Intel Macs | Current windowed code silently falls back from Metal to Vulkan, while strict offscreen mode is not yet validated on Intel hardware. | Never select Vulkan or reject by architecture macro; attempt the dedicated Metal path and report a clear capability error if initialization fails. |
 | Device failure | `CreateSystemDefaultDevice()` is currently unchecked. | Add a null check and an actionable initialization error. |
 | Multi-process caches | Pipeline cache is written directly with `FileAccess::WRITE` at `servers/rendering/rendering_device.cpp:8661-8676`; shader cache writes directly at `servers/rendering/renderer_rd/shader_rd.cpp:692-699`. Concurrent processes sharing `user://` can truncate/race. | Use per-process cache paths for tests, or implement locking plus temp-file/atomic replacement before claiming robust shared-cache concurrency. |
 | GPU pressure | Many processes multiply render-target rings, shader resources, and queues. | Bound output queue depth, expose allocation failure, and stress under memory pressure. |
 | Determinism | TAA, temporal upscalers, auto exposure, particles, clocks, and random seeds change results. | Fixed timestep/seeds/warm-up and separate deterministic parity fixtures. |
-| Mode scope | Editor/project manager, XR/additional outputs, OpenGL, HDR emulation, and x86 can trigger unreviewed native paths or fallback. | Fail those combinations before server creation in the first increment; add them only with dedicated tests. |
+| Mode scope | Editor/project manager, XR/additional outputs, OpenGL, and HDR emulation can trigger unreviewed native paths or fallback; Intel hardware remains unvalidated. | Fail unsupported feature combinations before server creation; keep architecture selection capability-based and add Intel coverage separately. |
 | Threading | Regular and separate render-thread paths, including macOS-version-specific barriers, may submit or retire frames differently. | Run the zero-window, zero-swapchain, lifetime, and readback suite in both modes. |
 | External code | A GDExtension can call AppKit independently of the engine. | State this boundary explicitly and use the process-wide DEV window guard to detect it in tests. |
 
