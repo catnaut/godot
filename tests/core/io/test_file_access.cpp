@@ -36,6 +36,11 @@ TEST_FORCE_LINK(test_file_access)
 #include "core/io/file_access.h"
 #include "tests/test_utils.h"
 
+#ifdef MACOS_ENABLED
+#include <signal.h>
+#include <sys/resource.h>
+#endif
+
 namespace TestFileAccess {
 
 TEST_CASE("[FileAccess] CSV read") {
@@ -296,5 +301,65 @@ TEST_CASE("[FileAccess] Cursor positioning") {
 		CHECK(f->get_position() == 5);
 	}
 }
+
+#ifdef MACOS_ENABLED
+TEST_CASE("[FileAccess] Flush reports delayed write errors") {
+	const String file_path = TestUtils::get_temp_path("file_access_flush_limit.bin");
+	DirAccess::remove_absolute(file_path);
+
+	Error open_error = OK;
+	Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE, &open_error);
+	REQUIRE(open_error == OK);
+	REQUIRE(file.is_valid());
+	if (file.is_null()) {
+		return;
+	}
+
+	struct rlimit original_limit = {};
+	struct sigaction original_action = {};
+	bool limit_changed = false;
+	bool action_changed = false;
+	bool setup_succeeded = getrlimit(RLIMIT_FSIZE, &original_limit) == 0 && sigaction(SIGXFSZ, nullptr, &original_action) == 0;
+	if (setup_succeeded) {
+		struct sigaction ignore_action = {};
+		ignore_action.sa_handler = SIG_IGN;
+		sigemptyset(&ignore_action.sa_mask);
+		action_changed = sigaction(SIGXFSZ, &ignore_action, nullptr) == 0;
+		setup_succeeded = action_changed;
+	}
+	if (setup_succeeded) {
+		struct rlimit limited = original_limit;
+		limited.rlim_cur = 0;
+		limit_changed = setrlimit(RLIMIT_FSIZE, &limited) == 0;
+		setup_succeeded = limit_changed;
+	}
+
+	uint8_t data[512] = {};
+	bool write_succeeded = false;
+	Error flush_error = FAILED;
+	if (setup_succeeded) {
+		write_succeeded = file->store_buffer(data, sizeof(data));
+		file->flush();
+		flush_error = file->get_error();
+	}
+	file->close();
+
+	bool limit_restored = true;
+	if (limit_changed) {
+		limit_restored = setrlimit(RLIMIT_FSIZE, &original_limit) == 0;
+	}
+	bool action_restored = true;
+	if (action_changed) {
+		action_restored = sigaction(SIGXFSZ, &original_action, nullptr) == 0;
+	}
+	DirAccess::remove_absolute(file_path);
+
+	REQUIRE(setup_succeeded);
+	REQUIRE(limit_restored);
+	REQUIRE(action_restored);
+	CHECK(write_succeeded);
+	CHECK(flush_error == ERR_FILE_CANT_WRITE);
+}
+#endif
 
 } // namespace TestFileAccess

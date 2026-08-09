@@ -714,7 +714,22 @@ void ShaderRD::_save_to_cache(Version *p_version, int p_group) {
 	f->flush();
 	write_error = f->get_error();
 	f.unref();
-	if (!write_succeeded || write_error != OK) {
+
+	bool temp_file_valid = false;
+	if (write_succeeded && write_error == OK) {
+		Error read_error = OK;
+		Ref<FileAccess> read_file = FileAccess::open(temp_path, FileAccess::READ, &read_error);
+		if (read_error == OK && read_file.is_valid()) {
+			const uint64_t expected_size = shader_cache_bytes.size();
+			temp_file_valid = read_file->get_length() == expected_size;
+			if (temp_file_valid && expected_size > 0) {
+				read_file->seek(expected_size - 1);
+				uint8_t last_byte = 0;
+				temp_file_valid = read_file->get_buffer(&last_byte, 1) == 1 && last_byte == shader_cache_bytes[expected_size - 1];
+			}
+		}
+	}
+	if (!temp_file_valid) {
 		DirAccess::remove_absolute(temp_path);
 		ERR_FAIL_MSG(vformat("Unable to write temporary shader cache file at %s.", temp_path));
 	}
