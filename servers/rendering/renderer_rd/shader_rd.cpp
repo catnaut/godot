@@ -1046,22 +1046,28 @@ void ShaderRD::_initialize_cache() {
 				ERR_FAIL_MSG(vformat("Unable to open shader cache directory at %s.", shader_cache_user_dir));
 			}
 
-			if (d->change_dir(name) != OK) {
-				Error err = d->make_dir(name);
-				if (err != OK) {
-					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
+			Error err = d->change_dir(name);
+			if (err != OK) {
+				err = d->make_dir(name);
+				if (err == OK || err == ERR_ALREADY_EXISTS) {
+					err = d->change_dir(name);
 				}
-
-				d->change_dir(name);
+			}
+			if (err != OK) {
+				shader_cache_user_dir_valid = false;
+				ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
 			}
 
-			if (d->change_dir(group_sha256[E.key]) != OK) {
-				Error err = d->make_dir(group_sha256[E.key]);
-				if (err != OK) {
-					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
+			err = d->change_dir(group_sha256[E.key]);
+			if (err != OK) {
+				err = d->make_dir(group_sha256[E.key]);
+				if (err == OK || err == ERR_ALREADY_EXISTS) {
+					err = d->change_dir(group_sha256[E.key]);
 				}
+			}
+			if (err != OK) {
+				shader_cache_user_dir_valid = false;
+				ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
 			}
 		}
 
