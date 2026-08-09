@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
 #include "core/string/ustring.h"
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_context_driver_metal.h"
 
@@ -256,6 +257,12 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 			RenderingContextDriverMetal::Surface *metal_surface = (RenderingContextDriverMetal::Surface *)(swap_chain->surface);
 			MTL::Drawable *drawable = metal_surface->next_drawable();
 			if (drawable) {
+				if (MetalRuntimeDiagnostics::is_enabled()) {
+					MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_REQUESTS_ENQUEUED);
+					drawable->addPresentedHandler([](MTL::Drawable *) {
+						MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_DRAWABLE_PRESENTED_CALLBACKS);
+					});
+				}
 				drawables.push_back(DrawRequest{
 						.drawable = NS::RetainPtr(drawable),
 						.vsync_mode = metal_surface->vsync_mode,
@@ -267,6 +274,8 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 		MTL::CommandBuffer *cb = cmd_buffer->get_command_buffer();
 		cb->addCompletedHandler([drawables = std::move(drawables)](MTL::CommandBuffer *) {
 			for (const DrawRequest &dr : drawables) {
+				MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_API_CALLS);
+				MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_DRAWABLE_PRESENT_CALLS);
 				switch (dr.vsync_mode) {
 					case DisplayServerEnums::VSYNC_DISABLED: {
 						dr.drawable->present();
@@ -326,6 +335,10 @@ Error RenderingDeviceDriverMetal::_execute_and_present(CommandQueueID p_cmd_queu
 }
 
 Error RenderingDeviceDriverMetal::command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_sem, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_sem, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+	MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_COMMAND_QUEUE_EXECUTE_AND_PRESENT_CALLS);
+	MetalRuntimeDiagnostics::increment(
+			MetalRuntimeDiagnostics::METAL_COMMAND_QUEUE_EXECUTE_AND_PRESENT_SWAP_CHAIN_ARGUMENTS,
+			p_swap_chains.size());
 	Error res;
 	if (use_barriers) {
 		res = _execute_and_present_barriers(p_cmd_queue, p_wait_sem, p_cmd_buffers, p_cmd_sem, p_cmd_fence, p_swap_chains);

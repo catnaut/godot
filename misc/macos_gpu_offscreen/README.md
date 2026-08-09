@@ -127,3 +127,43 @@ be exercised.
   reduce `--poll-interval-ms` for stress runs.
 - The tools prove native-window absence only. Metal Surface, swapchain,
   drawable, and present counters are separate engine instrumentation gates.
+
+## Metal Surface/drawable/present diagnostics
+
+Development and integration runs can opt in to one process-exit JSON report:
+
+```sh
+GODOT_MTL_DIAGNOSTICS=1 /path/to/godot --version
+```
+
+The stable `godot_metal_runtime_diagnostics_v1` object is written to stderr.
+It includes an explicit Metal context status plus thread-safe cumulative counts
+for context window and Surface creation, layer-backed Surface kinds, swapchain
+creation/acquisition, `CAMetalLayer::nextDrawable()`, both Metal present API
+paths, actual drawable-presented callbacks, and execute-and-present calls. The
+counter names describe API events rather than inferring whether a process is in
+GPU offscreen mode. Multiple logical windows accumulate in the same report.
+
+Diagnostics are disabled unless `GODOT_MTL_DIAGNOSTICS` is exactly `1`; the
+default path emits nothing and does not attach drawable callbacks. The report
+uses `atexit`, so it covers ordinary exits and handled initialization failures,
+but not crashes, `_exit()`, `std::_Exit()`, or forced termination.
+
+Run the supplied negative and positive controls against a Metal-enabled DEV or
+editor binary:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_metal_diagnostics.py \
+  --godot /path/to/godot.macos.editor.dev.arm64
+```
+
+The script requires default `--version` to remain silent, diagnostic `--help`
+and `--version` to report `not_initialized` with all-zero counters, and the
+ordinary Forward+ window fixture to exercise a layer-backed Surface,
+`nextDrawable`, a present API path, a presented callback, and a swapchain-bearing
+execute-and-present call. This ordinary visible project is only a positive
+control for observability.
+
+On macOS 26 or newer, prefix the command with
+`GODOT_MTL_FORCE_BARRIERS=1` to exercise the alternative path where
+`MTL::Drawable::present*()` is called from a command-buffer completion handler.

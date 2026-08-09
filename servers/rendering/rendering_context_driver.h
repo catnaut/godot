@@ -45,6 +45,11 @@ public:
 private:
 	HashMap<DisplayServerEnums::WindowID, SurfaceID> window_surface_map;
 
+protected:
+	// Driver-local opt-in diagnostics can observe the generic window-to-Surface
+	// boundary without coupling RenderingContextDriver to a concrete backend.
+	virtual void _window_create_diagnostic_event() {}
+
 public:
 	SurfaceID surface_get_from_window(DisplayServerEnums::WindowID p_window) const;
 	Error window_create(DisplayServerEnums::WindowID p_window, const void *p_platform_data);

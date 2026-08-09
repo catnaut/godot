@@ -43,6 +43,7 @@ RenderingContextDriver::SurfaceID RenderingContextDriver::surface_get_from_windo
 }
 
 Error RenderingContextDriver::window_create(DisplayServerEnums::WindowID p_window, const void *p_platform_data) {
+	_window_create_diagnostic_event();
 	SurfaceID surface = surface_create(p_platform_data);
 	if (surface != 0) {
 		window_surface_map[p_window] = surface;

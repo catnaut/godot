@@ -32,6 +32,7 @@
 
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/metal3_objects.h"
 #include "drivers/metal/metal_objects_shared.h"
 #include "drivers/metal/rendering_device_driver_metal3.h"
@@ -51,6 +52,37 @@ __attribute__((constructor)) static void InitializeLogging(void) {
 	LOG_INTERVALS = os_log_create("org.godotengine.godot.metal", "events");
 }
 
+static void track_drawable_present_request(MTL::Drawable *p_drawable) {
+	if (!MetalRuntimeDiagnostics::is_enabled()) {
+		return;
+	}
+
+	MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_REQUESTS_ENQUEUED);
+	p_drawable->addPresentedHandler([](MTL::Drawable *) {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_DRAWABLE_PRESENTED_CALLBACKS);
+	});
+}
+
+class MetalContextInitializationDiagnosticScope {
+	bool succeeded = false;
+
+public:
+	MetalContextInitializationDiagnosticScope() {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_CALLS);
+	}
+
+	~MetalContextInitializationDiagnosticScope() {
+		const MetalRuntimeDiagnostics::Counter result = succeeded
+				? MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_SUCCESSES
+				: MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_FAILURES;
+		MetalRuntimeDiagnostics::increment(result);
+	}
+
+	void mark_succeeded() {
+		succeeded = true;
+	}
+};
+
 RenderingContextDriverMetal::RenderingContextDriverMetal() {
 }
 
@@ -58,6 +90,7 @@ RenderingContextDriverMetal::~RenderingContextDriverMetal() {
 }
 
 Error RenderingContextDriverMetal::initialize() {
+	MetalContextInitializationDiagnosticScope diagnostic_scope;
 	if (OS::get_singleton()->get_environment("MTL_CAPTURE_ENABLED") == "1" || OS::get_singleton()->get_environment("MTLCAPTURE_DESTINATION_DEVELOPER_TOOLS_ENABLE") == "1") {
 		capture_available = true;
 	}
@@ -75,7 +108,12 @@ Error RenderingContextDriverMetal::initialize() {
 	int version = (int)props.features.highestFamily - (int)MTL::GPUFamilyApple1 + 1;
 	device.name = vformat("%s (Apple%d)", metal_device->name()->utf8String(), version);
 
+	diagnostic_scope.mark_succeeded();
 	return OK;
+}
+
+void RenderingContextDriverMetal::_window_create_diagnostic_event() {
+	MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::RENDERING_CONTEXT_WINDOW_CREATE_CALLS);
 }
 
 const RenderingContextDriver::Device &RenderingContextDriverMetal::device_get(uint32_t p_device_index) const {
@@ -106,6 +144,10 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceLayer : public Re
 public:
 	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device) :
 			Surface(p_device), layer(p_layer) {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_LAYER_CREATE_CALLS);
+		if (p_layer != nullptr) {
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_BACKED_SURFACE_CREATE_CALLS);
+		}
 		layer->setAllowsNextDrawableTimeout(true);
 		layer->setFramebufferOnly(true);
 		layer->setOpaque(!OS::get_singleton()->is_layered_allowed());
@@ -189,8 +231,10 @@ public:
 		MDFrameBuffer &frame_buffer = frame_buffers[rear];
 		frame_buffer.size = Size2i(width, height);
 
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_NEXT_DRAWABLE_CALLS);
 		CA::MetalDrawable *drawable = layer->nextDrawable();
 		ERR_FAIL_NULL_V_MSG(drawable, RDD::FramebufferID(), "no drawable available");
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_NEXT_DRAWABLE_SUCCESSES);
 		drawables[rear] = drawable;
 		frame_buffer.set_texture(0, drawable->texture());
 
@@ -198,6 +242,7 @@ public:
 	}
 
 	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override final {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_PRESENT_CALLS);
 		if (count == 0) {
 			return;
 		}
@@ -210,6 +255,9 @@ public:
 		count--;
 		front = (front + 1) % frame_buffers.size();
 
+		track_drawable_present_request(drawable);
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_API_CALLS);
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_COMMAND_BUFFER_PRESENT_DRAWABLE_CALLS);
 		if (vsync_mode != DisplayServerEnums::VSYNC_DISABLED) {
 			p_cmd_buffer->get_command_buffer()->presentDrawableAfterMinimumDuration(drawable, present_minimum_duration);
 		} else {
@@ -218,6 +266,7 @@ public:
 	}
 
 	MTL::Drawable *next_drawable() override final {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_NEXT_DRAWABLE_CALLS);
 		if (count == 0) {
 			return nullptr;
 		}
@@ -230,6 +279,7 @@ public:
 		count--;
 		front = (front + 1) % frame_buffers.size();
 
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_NEXT_DRAWABLE_SUCCESSES);
 		return drawable;
 	}
 
@@ -253,6 +303,10 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceOffscreen : publi
 public:
 	SurfaceOffscreen(CA::MetalLayer *p_layer, MTL::Device *p_device) :
 			Surface(p_device), layer(p_layer) {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LEGACY_OFFSCREEN_SURFACE_CREATE_CALLS);
+		if (p_layer != nullptr) {
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_BACKED_SURFACE_CREATE_CALLS);
+		}
 		layer->setAllowsNextDrawableTimeout(true);
 		layer->setFramebufferOnly(true);
 		layer->setOpaque(!OS::get_singleton()->is_layered_allowed());
@@ -346,8 +400,10 @@ public:
 		uint64_t now = OS::get_singleton()->get_ticks_usec();
 		if (now >= target_time) {
 			target_time = now + 1'000'000; // 1 second into the future.
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_NEXT_DRAWABLE_CALLS);
 			CA::MetalDrawable *drawable = layer->nextDrawable();
 			ERR_FAIL_NULL_V_MSG(drawable, RDD::FramebufferID(), "no drawable available");
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_LAYER_NEXT_DRAWABLE_SUCCESSES);
 			drawables[rear] = drawable;
 			frame_buffer.set_texture(0, drawable->texture());
 		} else {
@@ -358,9 +414,13 @@ public:
 	}
 
 	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override final {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_PRESENT_CALLS);
 		MDFrameBuffer *frame_buffer = &frame_buffers[rear];
 
 		if (drawables[rear] != nullptr) {
+			track_drawable_present_request(drawables[rear]);
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_PRESENT_API_CALLS);
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_COMMAND_BUFFER_PRESENT_DRAWABLE_CALLS);
 			p_cmd_buffer->get_command_buffer()->presentDrawable(drawables[rear]);
 			drawables[rear] = nullptr;
 		}
@@ -372,6 +432,7 @@ public:
 	}
 
 	MTL::Drawable *next_drawable() override final {
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_NEXT_DRAWABLE_CALLS);
 		if (count == 0) {
 			return nullptr;
 		}
@@ -384,6 +445,9 @@ public:
 		frame_buffer->unset_texture(0);
 		count--;
 
+		if (next != nullptr) {
+			MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_NEXT_DRAWABLE_SUCCESSES);
+		}
 		return next;
 	}
 
@@ -394,6 +458,7 @@ public:
 };
 
 RenderingContextDriver::SurfaceID RenderingContextDriverMetal::surface_create(const void *p_platform_data) {
+	MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SURFACE_CREATE_CALLS);
 	const WindowPlatformData *wpd = (const WindowPlatformData *)(p_platform_data);
 	Surface *surface;
 	if (String v = OS::get_singleton()->get_environment("GODOT_MTL_OFF_SCREEN"); v == U"1") {

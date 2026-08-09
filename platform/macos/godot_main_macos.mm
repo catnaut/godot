@@ -34,11 +34,20 @@
 #include "core/profiling/profiling.h"
 #include "main/main.h"
 
+#if defined(METAL_ENABLED)
+#include "drivers/metal/metal_runtime_diagnostics.h"
+#endif
+
 #if defined(ASAN_ENABLED)
 #include <sys/resource.h>
 #endif
 
 __attribute__((visibility("default"))) int main(int argc, char **argv) {
+#if defined(METAL_ENABLED)
+	// Register before OS selection so early argument/startup failures and
+	// --help/--version controls still emit an explicit zero-state report.
+	MetalRuntimeDiagnostics::initialize_from_environment();
+#endif
 	godot_init_profiler();
 
 #if defined(VULKAN_ENABLED)

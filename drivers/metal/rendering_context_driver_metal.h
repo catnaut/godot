@@ -49,6 +49,8 @@ protected:
 	MTL::Device *metal_device = nullptr;
 	Device device; // There is only one device on Apple Silicon.
 
+	void _window_create_diagnostic_event() final override;
+
 public:
 	Error initialize() final override;
 	const Device &device_get(uint32_t p_device_index) const final override;
