@@ -339,6 +339,11 @@ RendererCompositorRD::RendererCompositorRD() {
 			Error err = user_da->change_dir("shader_cache");
 			if (err != OK) {
 				err = user_da->make_dir("shader_cache");
+				if (err == OK || err == ERR_ALREADY_EXISTS) {
+					// Another process may have created the shared cache directory
+					// after change_dir() failed. Verify it is a usable directory.
+					err = user_da->change_dir("shader_cache");
+				}
 			}
 
 			if (err != OK) {
