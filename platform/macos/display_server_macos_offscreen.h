@@ -60,8 +60,8 @@ class DisplayServerMacOSOffscreen : public DisplayServerHeadless {
 	static Size2i _sanitize_resolution(const Size2i &p_resolution);
 	static bool _is_main_window(DisplayServerEnums::WindowID p_window);
 
-	// This stage initializes the surface-less main RenderingDevice. Rendering is
-	// deliberately pre-blit until a later texture-backed output stage exists.
+	// Initializes the surface-less main RenderingDevice and its texture-backed
+	// logical screen; normal compositor final blits target that screen.
 	Error _initialize_rendering(const String &p_rendering_driver);
 	void _finalize_rendering();
 
