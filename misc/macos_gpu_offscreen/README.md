@@ -1,8 +1,9 @@
 # macOS GPU offscreen validation tools
 
 The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
-root-viewport readback, and window/offscreen comparison runner are documented
-in [GPU_FIXTURE.md](GPU_FIXTURE.md). The tools below provide the independent
+pre-final root-viewport diagnostic, offscreen logical-screen final-output
+readback, and comparison runner are documented in
+[GPU_FIXTURE.md](GPU_FIXTURE.md). The tools below provide the independent
 native-window probes used alongside that GPU fixture.
 
 The final compositor output readback boundary, normal-window reference capture,

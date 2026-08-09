@@ -22,6 +22,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PROJECT = SCRIPT_DIR / "fixtures" / "gpu_validation"
 FIXTURE_RESULT_PREFIX = "GPU_FIXTURE_RESULT="
 OUTPUT_TAIL_BYTES = 12_000
+FIXTURE_SCHEMA_VERSION = 2
+FINAL_OUTPUT_NOT_READY_EXIT = 2
+PRE_FINAL_CAPTURE_SOURCE = "root_viewport_pre_final_blit"
+FINAL_OUTPUT_CAPTURE_SOURCE = "display_server_logical_screen_final_output"
+FINAL_WIDTH = 320
+FINAL_HEIGHT = 240
+RESIZE_WIDTH = 257
+RESIZE_HEIGHT = 193
 NOT_READY_MARKERS = (
     "not available until its surface-less main RenderingDevice",
     "macos-offscreen display server is not available",
@@ -47,6 +55,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--json-output", type=Path)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--validate-resize",
+        action="store_true",
+        help=(
+            "In offscreen mode, validate 320x240 -> 257x193 -> 320x240 final-output "
+            "resizing after the primary captures."
+        ),
+    )
     parser.add_argument(
         "--repeat",
         type=int,
@@ -133,49 +149,347 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_artifacts(case_dir: Path, fixture: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def _is_red_dominant(rgba: list[int]) -> bool:
+    return (
+        len(rgba) == 4
+        and rgba[0] >= 192
+        and rgba[0] >= rgba[1] + 96
+        and rgba[0] >= rgba[2] + 96
+        and rgba[3] >= 240
+    )
+
+
+def _is_blue_dominant(rgba: list[int]) -> bool:
+    return (
+        len(rgba) == 4
+        and rgba[2] >= 192
+        and rgba[2] >= rgba[0] + 96
+        and rgba[2] >= rgba[1] + 96
+        and rgba[3] >= 240
+    )
+
+
+def validate_calibration_pixels(
+    capture: dict[str, Any], raw_bytes: bytes, width: int, height: int, label: str
+) -> list[str]:
     failures: list[str] = []
-    image = fixture.get("image")
-    if not isinstance(image, dict):
-        return {}, ["fixture result has no image object"]
-    width = image.get("width")
-    height = image.get("height")
+    calibration = capture.get("calibration_pixels")
+    if not isinstance(calibration, dict):
+        return [f"{label} has no calibration_pixels object"]
+
+    observed: dict[str, list[int]] = {}
+    for name in ("red_top_left", "blue_bottom_right"):
+        sample = calibration.get(name)
+        if not isinstance(sample, dict):
+            failures.append(f"{label} has no {name} calibration sample")
+            continue
+        point = sample.get("point")
+        rgba = sample.get("rgba8")
+        if (
+            not isinstance(point, list)
+            or len(point) != 2
+            or not all(isinstance(value, int) for value in point)
+        ):
+            failures.append(f"{label} {name} has an invalid point: {point}")
+            continue
+        if (
+            not isinstance(rgba, list)
+            or len(rgba) != 4
+            or not all(isinstance(value, int) and 0 <= value <= 255 for value in rgba)
+        ):
+            failures.append(f"{label} {name} has invalid RGBA8 values: {rgba}")
+            continue
+        x, y = point
+        if not 0 <= x < width or not 0 <= y < height:
+            failures.append(f"{label} {name} point is outside {width}x{height}: {point}")
+            continue
+        offset = (y * width + x) * 4
+        artifact_rgba = list(raw_bytes[offset : offset + 4])
+        if artifact_rgba != rgba:
+            failures.append(
+                f"{label} {name} metadata differs from its RGBA8 artifact: "
+                f"{rgba} != {artifact_rgba}"
+            )
+        observed[name] = rgba
+
+    red = observed.get("red_top_left")
+    blue = observed.get("blue_bottom_right")
+    if red is not None and not _is_red_dominant(red):
+        failures.append(f"{label} red calibration pixel is not red-dominant: {red}")
+    if blue is not None and not _is_blue_dominant(blue):
+        failures.append(f"{label} blue calibration pixel is not blue-dominant: {blue}")
+    if capture.get("calibration_passed") is not True:
+        failures.append(f"{label} did not report calibration_passed=true")
+    return failures
+
+
+def validate_capture_artifacts(
+    case_dir: Path,
+    capture: dict[str, Any],
+    label: str,
+    expected_source: str,
+    expected_size: tuple[int, int],
+) -> tuple[dict[str, Any], list[str]]:
+    failures: list[str] = []
+    if capture.get("schema_version") != 1:
+        failures.append(
+            f"{label} has unsupported capture schema: {capture.get('schema_version')}"
+        )
+    if capture.get("capture_source") != expected_source:
+        failures.append(
+            f"{label} capture_source mismatch: {capture.get('capture_source')}"
+        )
+    if capture.get("status") != "pass" or capture.get("passed") is not True:
+        failures.append(f"{label} did not report a passing capture")
+    if capture.get("canonical_format") != "RGBA8":
+        failures.append(
+            f"{label} canonical format is not RGBA8: {capture.get('canonical_format')}"
+        )
+    color_space = capture.get("color_space")
+    if not isinstance(color_space, dict) or "expected" not in color_space:
+        failures.append(f"{label} has no color-space metadata")
+
+    width = capture.get("width")
+    height = capture.get("height")
     if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
-        failures.append(f"fixture returned an invalid image size: {width}x{height}")
+        failures.append(f"{label} returned an invalid image size: {width}x{height}")
         width = 0
         height = 0
+    elif (width, height) != expected_size:
+        failures.append(
+            f"{label} size mismatch: expected {expected_size[0]}x{expected_size[1]}, "
+            f"got {width}x{height}"
+        )
 
-    png_path = Path(str(image.get("png_path", case_dir / "frame.png")))
-    rgba_path = Path(str(image.get("rgba8_path", case_dir / "frame.rgba8")))
+    png_value = capture.get("png_path")
+    rgba_value = capture.get("rgba8_path")
+    png_path = Path(str(png_value)) if isinstance(png_value, str) else case_dir / "missing.png"
+    rgba_path = (
+        Path(str(rgba_value)) if isinstance(rgba_value, str) else case_dir / "missing.rgba8"
+    )
     artifacts: dict[str, Any] = {
+        "label": label,
+        "capture_source": capture.get("capture_source"),
         "width": width,
         "height": height,
         "png_path": str(png_path),
         "rgba8_path": str(rgba_path),
     }
     if not png_path.is_file():
-        failures.append(f"PNG artifact does not exist: {png_path}")
+        failures.append(f"{label} PNG artifact does not exist: {png_path}")
     else:
         artifacts["png_byte_count"] = png_path.stat().st_size
         artifacts["png_sha256"] = sha256_file(png_path)
+        if artifacts["png_byte_count"] <= 0:
+            failures.append(f"{label} PNG artifact is empty: {png_path}")
     if not rgba_path.is_file():
-        failures.append(f"RGBA8 artifact does not exist: {rgba_path}")
+        failures.append(f"{label} RGBA8 artifact does not exist: {rgba_path}")
     else:
-        expected_size = width * height * 4
+        expected_byte_count = width * height * 4
         actual_size = rgba_path.stat().st_size
         artifacts["rgba8_byte_count"] = actual_size
         artifacts["rgba8_sha256"] = sha256_file(rgba_path)
-        if actual_size != expected_size:
+        if actual_size != expected_byte_count:
             failures.append(
-                f"RGBA8 artifact size mismatch: expected {expected_size}, got {actual_size}"
+                f"{label} RGBA8 artifact size mismatch: expected {expected_byte_count}, "
+                f"got {actual_size}"
             )
-        fixture_hash = image.get("raw_sha256")
+        fixture_hash = capture.get("raw_sha256")
         if fixture_hash and fixture_hash != artifacts["rgba8_sha256"]:
             failures.append(
-                "fixture and runner disagree on RGBA8 SHA-256: "
+                f"{label} fixture and runner disagree on RGBA8 SHA-256: "
                 f"{fixture_hash} != {artifacts['rgba8_sha256']}"
             )
+        raw_bytes = rgba_path.read_bytes()
+        if actual_size == expected_byte_count and width > 0 and height > 0:
+            failures.extend(
+                validate_calibration_pixels(capture, raw_bytes, width, height, label)
+            )
     return artifacts, failures
+
+
+def validate_resize_wait(
+    capture: dict[str, Any], label: str, expected_size: tuple[int, int]
+) -> list[str]:
+    failures: list[str] = []
+    wait = capture.get("wait")
+    if not isinstance(wait, dict) or wait.get("passed") is not True:
+        return [f"{label} has no successful resize wait record"]
+    if wait.get("target_size") != list(expected_size):
+        failures.append(f"{label} target-size metadata mismatch: {wait.get('target_size')}")
+    if wait.get("applied_size") != list(expected_size):
+        failures.append(f"{label} applied-size metadata mismatch: {wait.get('applied_size')}")
+    callback_delta = wait.get("size_changed_callback_delta")
+    if not isinstance(callback_delta, int) or callback_delta < 1:
+        failures.append(f"{label} did not observe a size_changed callback")
+    completed_frames = wait.get("completed_frames")
+    if not isinstance(completed_frames, int) or completed_frames < 2:
+        failures.append(f"{label} did not wait for at least two completed frames")
+    return failures
+
+
+def validate_final_output(
+    case_dir: Path,
+    fixture: dict[str, Any],
+    mode: str,
+    validate_resize: bool,
+) -> tuple[dict[str, Any], list[str], bool]:
+    failures: list[str] = []
+    final_output = fixture.get("final_output")
+    if not isinstance(final_output, dict):
+        return {}, ["fixture result has no final_output object"], False
+
+    if mode == "window":
+        if final_output.get("status") != "not_applicable":
+            failures.append("normal-window final_output status is not not_applicable")
+        if final_output.get("attempted") is not False:
+            failures.append("normal-window fixture attempted DisplayServer.screen_get_image")
+        if final_output.get("capture_source") != "not_applicable_normal_window":
+            failures.append("normal-window final_output has an unexpected capture source")
+        if final_output.get("png_path") or final_output.get("rgba8_path"):
+            failures.append("normal-window fixture reported physical-screen capture artifacts")
+        return {"status": "not_applicable", "attempted": False}, failures, False
+
+    if final_output.get("capture_source") != FINAL_OUTPUT_CAPTURE_SOURCE:
+        failures.append(
+            "offscreen final_output capture_source mismatch: "
+            f"{final_output.get('capture_source')}"
+        )
+    if final_output.get("capture_api") != "DisplayServer.screen_get_image":
+        failures.append("offscreen final_output did not use DisplayServer.screen_get_image")
+    if final_output.get("attempted") is not True:
+        failures.append("offscreen final_output was not attempted")
+
+    if final_output.get("status") == "not_ready":
+        if final_output.get("passed") is not False:
+            failures.append("not-ready final_output incorrectly reported passed=true")
+        if not isinstance(final_output.get("failure"), str) or not final_output["failure"]:
+            failures.append("not-ready final_output has no failure reason")
+        return {"status": "not_ready", "attempted": True}, failures, True
+
+    if final_output.get("status") != "pass" or final_output.get("passed") is not True:
+        failures.append(
+            f"offscreen final_output did not pass: {final_output.get('status')} "
+            f"{final_output.get('failure')}"
+        )
+        return {}, failures, False
+
+    primary, primary_failures = validate_capture_artifacts(
+        case_dir,
+        final_output,
+        "final_output.primary",
+        FINAL_OUTPUT_CAPTURE_SOURCE,
+        (FINAL_WIDTH, FINAL_HEIGHT),
+    )
+    failures.extend(primary_failures)
+    color_space = final_output.get("color_space")
+    if not isinstance(color_space, dict) or color_space.get("expected") != "rec709_nonlinear_srgb":
+        failures.append("final_output has an unexpected expected color space")
+
+    repeat_capture = final_output.get("repeat_capture")
+    repeat: dict[str, Any] = {}
+    if not isinstance(repeat_capture, dict):
+        failures.append("final_output has no repeat_capture object")
+    else:
+        repeat, repeat_failures = validate_capture_artifacts(
+            case_dir,
+            repeat_capture,
+            "final_output.repeat",
+            FINAL_OUTPUT_CAPTURE_SOURCE,
+            (FINAL_WIDTH, FINAL_HEIGHT),
+        )
+        failures.extend(repeat_failures)
+
+    determinism = final_output.get("determinism")
+    if not isinstance(determinism, dict) or determinism.get("passed") is not True:
+        failures.append("final_output did not report exact within-process determinism")
+    if primary.get("rgba8_sha256") != repeat.get("rgba8_sha256"):
+        failures.append("primary and repeat final-output RGBA8 artifacts are not identical")
+
+    artifacts: dict[str, Any] = {
+        "status": "pass",
+        "primary": primary,
+        "repeat": repeat,
+        "resize": None,
+    }
+    resize = final_output.get("resize_validation")
+    if validate_resize:
+        if not isinstance(resize, dict) or resize.get("requested") is not True:
+            failures.append("requested resize validation has no result object")
+        elif resize.get("status") != "pass" or resize.get("passed") is not True:
+            failures.append(f"resize validation did not pass: {resize.get('failure')}")
+        else:
+            same_capture = resize.get("same_size")
+            resized_capture = resize.get("resized")
+            restored_capture = resize.get("restored")
+            resize_artifacts: dict[str, Any] = {}
+            if not isinstance(same_capture, dict):
+                failures.append("resize validation has no same_size capture")
+            else:
+                same_artifacts, same_failures = validate_capture_artifacts(
+                    case_dir,
+                    same_capture,
+                    "final_output.resize.same_size",
+                    FINAL_OUTPUT_CAPTURE_SOURCE,
+                    (FINAL_WIDTH, FINAL_HEIGHT),
+                )
+                failures.extend(same_failures)
+                resize_artifacts["same_size"] = same_artifacts
+                if same_capture.get("size_changed_callback_delta") != 0:
+                    failures.append("same-size no-op emitted a size_changed callback")
+                if same_capture.get("matches_initial_sha256") is not True:
+                    failures.append("same-size no-op did not match the initial final output")
+                if same_artifacts.get("rgba8_sha256") != primary.get("rgba8_sha256"):
+                    failures.append("same-size no-op artifact differs from primary final output")
+
+            if not isinstance(resized_capture, dict):
+                failures.append("resize validation has no 257x193 capture")
+            else:
+                resized_artifacts, resized_failures = validate_capture_artifacts(
+                    case_dir,
+                    resized_capture,
+                    "final_output.resize.257x193",
+                    FINAL_OUTPUT_CAPTURE_SOURCE,
+                    (RESIZE_WIDTH, RESIZE_HEIGHT),
+                )
+                failures.extend(resized_failures)
+                failures.extend(
+                    validate_resize_wait(
+                        resized_capture,
+                        "final_output.resize.257x193",
+                        (RESIZE_WIDTH, RESIZE_HEIGHT),
+                    )
+                )
+                resize_artifacts["resized"] = resized_artifacts
+
+            if not isinstance(restored_capture, dict):
+                failures.append("resize validation has no restored capture")
+            else:
+                restored_artifacts, restored_failures = validate_capture_artifacts(
+                    case_dir,
+                    restored_capture,
+                    "final_output.resize.restored",
+                    FINAL_OUTPUT_CAPTURE_SOURCE,
+                    (FINAL_WIDTH, FINAL_HEIGHT),
+                )
+                failures.extend(restored_failures)
+                failures.extend(
+                    validate_resize_wait(
+                        restored_capture,
+                        "final_output.resize.restored",
+                        (FINAL_WIDTH, FINAL_HEIGHT),
+                    )
+                )
+                resize_artifacts["restored"] = restored_artifacts
+                if restored_capture.get("matches_initial_sha256") is not True:
+                    failures.append("restored output did not match the initial final output")
+                if restored_artifacts.get("rgba8_sha256") != primary.get("rgba8_sha256"):
+                    failures.append("restored artifact differs from primary final output")
+            artifacts["resize"] = resize_artifacts
+    elif not isinstance(resize, dict) or resize.get("requested") is not False:
+        failures.append("unrequested resize validation has inconsistent metadata")
+
+    return artifacts, failures, False
 
 
 def build_command(
@@ -184,6 +498,7 @@ def build_command(
     mode: str,
     case_dir: Path,
     extra_arguments: list[str],
+    validate_resize: bool,
 ) -> list[str]:
     command = [str(godot)]
     if mode == "offscreen":
@@ -216,6 +531,8 @@ def build_command(
             mode,
         ]
     )
+    if validate_resize and mode == "offscreen":
+        command.append("--fixture-validate-resize")
     return command
 
 
@@ -234,9 +551,12 @@ def run_case(
     case_dir: Path,
     timeout: float,
     extra_arguments: list[str],
+    validate_resize: bool,
 ) -> dict[str, Any]:
     case_dir.mkdir(parents=True, exist_ok=True)
-    command = build_command(godot, project, mode, case_dir, extra_arguments)
+    command = build_command(
+        godot, project, mode, case_dir, extra_arguments, validate_resize
+    )
     stdout_path = case_dir / "godot.stdout"
     stderr_path = case_dir / "godot.stderr"
     process: subprocess.Popen[Any] | None = None
@@ -278,25 +598,88 @@ def run_case(
         failures.append(f"Godot exceeded the hard timeout of {timeout:.3f} seconds")
 
     combined_output = stdout + "\n" + stderr
-    not_ready = classify_not_ready(mode, return_code, combined_output)
+    startup_not_ready = fixture is None and classify_not_ready(mode, return_code, combined_output)
+    final_output_not_ready = False
     artifacts: dict[str, Any] = {}
+    final_output_artifacts: dict[str, Any] = {}
     if fixture is not None:
-        artifacts, artifact_failures = validate_artifacts(case_dir, fixture)
-        failures.extend(artifact_failures)
-        if not fixture.get("passed", False):
-            failures.append("fixture reported failure")
-        if return_code != 0:
-            failures.append(f"fixture process exited with {return_code}, expected 0")
-    elif not not_ready:
+        if fixture.get("schema_version") != FIXTURE_SCHEMA_VERSION:
+            failures.append(
+                f"fixture schema mismatch: expected {FIXTURE_SCHEMA_VERSION}, "
+                f"got {fixture.get('schema_version')}"
+            )
+
+        pre_final_blit = fixture.get("pre_final_blit")
+        if not isinstance(pre_final_blit, dict):
+            failures.append("fixture result has no pre_final_blit object")
+        else:
+            artifacts, artifact_failures = validate_capture_artifacts(
+                case_dir,
+                pre_final_blit,
+                "pre_final_blit",
+                PRE_FINAL_CAPTURE_SOURCE,
+                (FINAL_WIDTH, FINAL_HEIGHT),
+            )
+            failures.extend(artifact_failures)
+
+        (
+            final_output_artifacts,
+            final_output_failures,
+            final_output_not_ready,
+        ) = validate_final_output(case_dir, fixture, mode, validate_resize)
+        failures.extend(final_output_failures)
+
+        fixture_failures = fixture.get("failures")
+        readiness_failures = fixture.get("readiness_failures")
+        if not isinstance(fixture_failures, list):
+            failures.append("fixture failures field is not an array")
+            fixture_failures = []
+        if not isinstance(readiness_failures, list):
+            failures.append("fixture readiness_failures field is not an array")
+            readiness_failures = []
+        if fixture_failures:
+            failures.extend(f"fixture: {failure}" for failure in fixture_failures)
+
+        fixture_status = fixture.get("status")
+        if final_output_not_ready:
+            if mode != "offscreen":
+                failures.append("only offscreen mode may report final_output_not_ready")
+            if fixture_status != "final_output_not_ready":
+                failures.append(
+                    f"not-ready final_output has inconsistent fixture status: {fixture_status}"
+                )
+            if fixture.get("passed") is not False:
+                failures.append("final_output_not_ready fixture incorrectly reported passed=true")
+            if not readiness_failures:
+                failures.append("final_output_not_ready fixture has no readiness failure")
+            if return_code != FINAL_OUTPUT_NOT_READY_EXIT:
+                failures.append(
+                    "final_output_not_ready fixture exited with "
+                    f"{return_code}, expected {FINAL_OUTPUT_NOT_READY_EXIT}"
+                )
+        else:
+            if readiness_failures:
+                failures.extend(
+                    f"unexpected readiness failure: {failure}"
+                    for failure in readiness_failures
+                )
+            if fixture_status != "pass" or fixture.get("passed") is not True:
+                failures.append(f"fixture reported non-passing status: {fixture_status}")
+            if return_code != 0:
+                failures.append(f"fixture process exited with {return_code}, expected 0")
+    elif not startup_not_ready:
         failures.append("Godot did not emit a GPU_FIXTURE_RESULT record")
         if return_code != 0:
             failures.append(f"Godot exited with {return_code}")
 
-    if not_ready:
+    if failures:
+        status = "fail"
+        passed = False
+    elif startup_not_ready:
         status = "not_ready"
         passed = False
-    elif failures:
-        status = "fail"
+    elif final_output_not_ready:
+        status = "final_output_not_ready"
         passed = False
     else:
         status = "pass"
@@ -305,7 +688,8 @@ def run_case(
         "mode": mode,
         "status": status,
         "passed": passed,
-        "not_ready": not_ready,
+        "not_ready": startup_not_ready,
+        "final_output_not_ready": final_output_not_ready,
         "failures": failures,
         "command": command,
         "cwd": str(project),
@@ -323,6 +707,8 @@ def run_case(
         },
         "fixture": fixture,
         "artifacts": artifacts,
+        "final_output_artifacts": final_output_artifacts,
+        "final_artifacts": final_output_artifacts.get("primary", {}),
     }
 
 
@@ -332,14 +718,17 @@ def compare_rgba8(
     channel_tolerance: int,
     max_mean_absolute_error: float,
     min_within_tolerance_pixel_ratio: float,
+    artifact_key: str = "artifacts",
+    comparison_source: str = "pre_final_blit",
 ) -> dict[str, Any]:
-    ref_artifacts = reference["artifacts"]
-    candidate_artifacts = candidate["artifacts"]
+    ref_artifacts = reference[artifact_key]
+    candidate_artifacts = candidate[artifact_key]
     dimensions_match = (
         ref_artifacts.get("width") == candidate_artifacts.get("width")
         and ref_artifacts.get("height") == candidate_artifacts.get("height")
     )
     result: dict[str, Any] = {
+        "comparison_source": comparison_source,
         "reference_mode": reference["mode"],
         "candidate_mode": candidate["mode"],
         "dimensions_match": dimensions_match,
@@ -455,7 +844,7 @@ def main() -> int:
         configuration_failures.append(f"Godot project does not exist: {project}")
     if configuration_failures:
         result = {
-            "schema_version": 1,
+            "schema_version": FIXTURE_SCHEMA_VERSION,
             "tool": "run_gpu_fixture",
             "status": "fail",
             "passed": False,
@@ -485,15 +874,31 @@ def main() -> int:
                     case_dir,
                     args.timeout,
                     args.extra_godot_arg,
+                    args.validate_resize,
                 )
             )
-            if cases[mode][-1]["status"] == "not_ready":
+            if cases[mode][-1]["status"] in (
+                "not_ready",
+                "final_output_not_ready",
+            ):
                 break
 
-    comparisons: dict[str, Any] = {"determinism": {}, "window_vs_offscreen": None}
+    comparisons: dict[str, Any] = {
+        "pre_final_blit": {
+            "role": "auxiliary",
+            "determinism": {},
+            "window_vs_offscreen": None,
+        },
+        "final_output": {
+            "role": "required_offscreen_only",
+            "normal_window_capture": "intentionally_not_attempted",
+            "determinism": {"offscreen": []},
+        },
+    }
     comparison_failures: list[str] = []
+    auxiliary_findings: list[str] = []
     for mode, mode_cases in cases.items():
-        comparisons["determinism"][mode] = []
+        comparisons["pre_final_blit"]["determinism"][mode] = []
         if not mode_cases or not all(case["passed"] for case in mode_cases):
             continue
         for run_index in range(1, len(mode_cases)):
@@ -503,11 +908,32 @@ def main() -> int:
                 0,
                 0.0,
                 1.0,
+                comparison_source="root_viewport_pre_final_blit",
             )
-            comparisons["determinism"][mode].append(comparison)
+            comparisons["pre_final_blit"]["determinism"][mode].append(comparison)
+            if not comparison["exact_pixels"]:
+                auxiliary_findings.append(
+                    f"auxiliary pre-final-blit {mode} run 1 and run "
+                    f"{run_index + 1} are not pixel-exact"
+                )
+
+    offscreen_cases = cases.get("offscreen", [])
+    if offscreen_cases and all(case["passed"] for case in offscreen_cases):
+        for run_index in range(1, len(offscreen_cases)):
+            comparison = compare_rgba8(
+                offscreen_cases[0],
+                offscreen_cases[run_index],
+                0,
+                0.0,
+                1.0,
+                artifact_key="final_artifacts",
+                comparison_source="display_server_logical_screen_final_output",
+            )
+            comparisons["final_output"]["determinism"]["offscreen"].append(comparison)
             if not comparison["exact_pixels"]:
                 comparison_failures.append(
-                    f"{mode} run 1 and run {run_index + 1} are not pixel-exact"
+                    f"offscreen final output run 1 and run {run_index + 1} "
+                    "are not pixel-exact"
                 )
 
     if (
@@ -523,25 +949,34 @@ def main() -> int:
             args.channel_tolerance,
             args.max_mean_absolute_error,
             args.min_within_tolerance_pixel_ratio,
+            comparison_source="root_viewport_pre_final_blit",
         )
-        comparisons["window_vs_offscreen"] = cross_comparison
+        comparisons["pre_final_blit"]["window_vs_offscreen"] = cross_comparison
         if not cross_comparison["passed"]:
-            comparison_failures.append("window and offscreen images exceeded tolerance")
+            auxiliary_findings.append(
+                "auxiliary window/offscreen pre-final-blit images exceeded tolerance"
+            )
 
     flat_cases = [case for mode_cases in cases.values() for case in mode_cases]
     any_failure = any(case["status"] == "fail" for case in flat_cases)
     any_not_ready = any(case["status"] == "not_ready" for case in flat_cases)
+    any_final_output_not_ready = any(
+        case["status"] == "final_output_not_ready" for case in flat_cases
+    )
     if any_failure or comparison_failures:
         status = "fail"
         exit_code = 1
+    elif any_final_output_not_ready:
+        status = "final_output_not_ready"
+        exit_code = FINAL_OUTPUT_NOT_READY_EXIT
     elif any_not_ready:
         status = "not_ready"
-        exit_code = 2
+        exit_code = FINAL_OUTPUT_NOT_READY_EXIT
     else:
         status = "pass"
         exit_code = 0
     result = {
-        "schema_version": 1,
+        "schema_version": FIXTURE_SCHEMA_VERSION,
         "tool": "run_gpu_fixture",
         "status": status,
         "passed": status == "pass",
@@ -552,10 +987,12 @@ def main() -> int:
         ),
         "requested_mode": requested_mode,
         "repeat": args.repeat,
+        "validate_resize": args.validate_resize,
         "godot": str(godot),
         "project": str(project),
         "output_dir": str(output_dir),
         "failures": comparison_failures,
+        "auxiliary_findings": auxiliary_findings,
         "cases": cases,
         "comparisons": comparisons,
     }

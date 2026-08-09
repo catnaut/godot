@@ -4,7 +4,8 @@
 macOS window path and strict `--gpu-offscreen`. It is deliberately independent
 of engine implementation code. The project exits by itself, reports one
 `GPU_FIXTURE_RESULT=<json>` record, and returns a nonzero status when a GPU,
-compute, particle, render, or readback assertion fails.
+compute, particle, render, or readback assertion fails or when the offscreen
+final-output readback seam is not ready.
 
 This is not a headless, hidden-window, minimized-window, or virtual-display
 test. The `window` case intentionally creates a normal visible window as the
@@ -26,9 +27,25 @@ Every successful run checks all of the following:
 - a fixed camera, two lit 3D meshes, a custom spatial shader, a custom 2D
   shader, and a root-viewport `SCREEN_TEXTURE` post-process render at 320x240;
 - `GPUParticles2D` takes the Forward+/GPU-only explicit emission path and
-  reports a non-empty GPU capture rectangle; and
-- the final root viewport is read back as RGBA8 and saved as both `frame.png`
-  and `frame.rgba8`.
+  reports a non-empty GPU capture rectangle;
+- the root viewport is read back as a **pre-final-compositor-blit** diagnostic
+  and saved as both `viewport_pre_final_blit.png` and
+  `viewport_pre_final_blit.rgba8`;
+- only in `macos-offscreen`, after `RenderingServer.frame_post_draw`,
+  `DisplayServer.screen_get_image()` reads the texture-backed logical screen's
+  final compositor output. It is saved as `final_screen.png` and tightly packed
+  `final_screen.rgba8`, then captured again after two completed frames for an
+  exact stability check; and
+- asymmetric red/top-left and blue/bottom-right calibration patches verify
+  channel order and orientation. Every capture records its source, stage,
+  source/canonical image format, expected color space, dimensions, hashes, and
+  calibration coordinates/values.
+
+The normal-window case deliberately does **not** call
+`DisplayServer.screen_get_image()`: on the macOS window DisplayServer that API
+is a physical-screen screenshot, not the swapchain's final drawable contents.
+Consequently, root-viewport window/offscreen comparison is retained only as an
+auxiliary pre-final-blit signal; it is not presented as final-output parity.
 
 The raw image is part of the test contract. It avoids treating differences in
 PNG encoders or metadata as pixel differences, while the PNG remains the
@@ -52,8 +69,17 @@ only after the particle state is frozen.
 On the audited Apple M5/c8e75ad build, two separate normal-window processes
 produced byte-identical PNG and RGBA8 output. Exact hashes are a same-machine,
 same-build determinism check; they are not golden hashes for other GPU models
-or engine revisions. Window/offscreen parity uses configurable per-channel
-tolerance in addition to reporting exact hashes.
+or engine revisions. The offscreen logical-screen capture must match its
+repeat capture exactly. Across repeated offscreen processes, the runner also
+requires exact final RGBA8 output. Configurable per-channel tolerance applies
+only to the auxiliary window/offscreen pre-final-blit comparison.
+
+With `--validate-resize`, offscreen additionally checks a same-size 320x240
+no-op followed by 320x240 -> 257x193 -> 320x240. Each real resize must emit a
+viewport size callback, report the requested logical size, and complete at
+least two post-draw frames before readback. The restored RGBA8 hash must match
+the initial hash. The capture API exposes no texture generation identifier, so
+the result states that explicitly rather than inventing one.
 
 ## Runner
 
@@ -74,6 +100,16 @@ python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
   --godot /path/to/godot.macos.editor.dev.arm64 \
   --mode offscreen \
   --output-dir /private/tmp/godot-gpu-offscreen
+```
+
+Add the optional resize lifecycle validation:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
+  --godot /path/to/godot.macos.editor.dev.arm64 \
+  --mode offscreen \
+  --validate-resize \
+  --output-dir /private/tmp/godot-gpu-offscreen-resize
 ```
 
 Run both and compare their first successful images:
@@ -99,36 +135,46 @@ Runner outcomes are intentionally distinct:
 
 | JSON `status` | Exit | Meaning |
 | --- | ---: | --- |
-| `pass` | 0 | Every requested run and comparison passed. |
+| `pass` | 0 | Every requested run and required final-output check passed. |
 | `fail` | 1 | The process, fixture, artifact, determinism, or parity check failed. |
 | `not_ready` | 2 | Strict offscreen failed at the known fail-closed integration seam before the fixture could start. This is never reported as a pass. |
+| `final_output_not_ready` | 2 | Metal, Forward+, compute, and the pre-final-blit capture ran, but `macos-offscreen` returned an empty logical-screen final image. This is never reported as a pass. |
 
-At baseline `c8e75ad`, `--gpu-offscreen` exits 1 with the explicit
-"surface-less main RenderingDevice and texture-backed output" unavailable
-message. The runner recognizes only this narrow, known diagnostic family as
-`not_ready`; crashes and unknown startup failures remain `fail`.
+The runner recognizes only the narrow, known startup diagnostic family as
+`not_ready`. Once the project starts, an empty offscreen final image must be
+reported by the fixture as `final_output_not_ready` with process exit 2.
+Crashes, unknown startup failures, malformed artifacts, or inconsistent
+status/exit pairs remain `fail`.
 
 For each image comparison the JSON includes PNG and RGBA8 SHA-256 values,
 exact-file and exact-pixel booleans, differing channel/pixel counts, exact and
 within-tolerance pixel ratios, mean absolute error, RMS error, maximum error,
-and per-channel mean/maximum errors. Repeated runs of one mode must be exactly
-pixel-identical. Only the window/offscreen comparison uses the configured
-tolerance.
+and per-channel mean/maximum errors. Repeated offscreen final-output captures
+must be exactly pixel-identical. The pre-final-blit comparisons are labeled
+`auxiliary`; only their window/offscreen comparison uses configured tolerance.
 
 ## Artifacts
 
 Each `MODE/run_N` directory contains:
 
-- `frame.png`: root viewport readback;
-- `frame.rgba8`: tightly packed row-major RGBA8 pixels;
+- `viewport_pre_final_blit.png`: root viewport readback before the final
+  compositor blit;
+- `viewport_pre_final_blit.rgba8`: its tightly packed row-major RGBA8 pixels;
+- on a passing offscreen run, `final_screen.png` and `final_screen.rgba8`: the
+  required logical-screen final output;
+- on a passing offscreen run, `final_screen_repeat.png` and
+  `final_screen_repeat.rgba8`: the same-process final-output stability capture;
+- when resize validation is requested, `final_screen_same_size.*`,
+  `final_screen_257x193.*`, and `final_screen_restored.*`;
 - `fixture_result.json`: the project's own full result;
 - `godot.stdout` and `godot.stderr`: captured process streams; and
 - `godot.log`: an explicit per-run Godot log path.
 
 The runner's top-level JSON embeds the fixture result, renderer/device
-identity, exact compute input/expected/actual arrays, representative RGBA8
-pixels, artifact hashes, command, exit status, elapsed time, timeout/cleanup
-state, and comparisons.
+identity, exact compute input/expected/actual arrays, representative and
+calibration RGBA8 pixels, capture-source/format/color-space metadata, artifact
+hashes, command, exit status, elapsed time, timeout/cleanup state, and required
+versus auxiliary comparisons.
 
 ## Native-window positive control
 

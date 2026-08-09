@@ -2,9 +2,14 @@ extends Node
 
 const WIDTH := 320
 const HEIGHT := 240
+const RESIZE_WIDTH := 257
+const RESIZE_HEIGHT := 193
 const RESULT_PREFIX := "GPU_FIXTURE_RESULT="
 const DEFAULT_OUTPUT_DIR := "user://gpu_validation"
 const COMPUTE_LOCAL_SIZE := 8
+const CAPTURE_SCHEMA_VERSION := 1
+const RESIZE_SETTLE_FRAMES := 2
+const RESIZE_WAIT_FRAME_LIMIT := 120
 const COMPUTE_SOURCE := """
 #version 450
 
@@ -30,11 +35,14 @@ void main() {
 
 var _output_dir := ""
 var _requested_mode := "unspecified"
+var _validate_resize := false
+var _size_changed_count := 0
 var _particles: GPUParticles2D
 
 
 func _ready() -> void:
 	_parse_user_arguments()
+	get_viewport().size_changed.connect(_on_viewport_size_changed)
 	_build_scene()
 	call_deferred("_run_validation")
 
@@ -52,11 +60,17 @@ func _parse_user_arguments() -> void:
 				if index + 1 < arguments.size():
 					_requested_mode = arguments[index + 1]
 					index += 1
+			"--fixture-validate-resize":
+				_validate_resize = true
 		index += 1
 	if _output_dir.is_empty():
 		_output_dir = ProjectSettings.globalize_path(DEFAULT_OUTPUT_DIR)
 	else:
 		_output_dir = ProjectSettings.globalize_path(_output_dir)
+
+
+func _on_viewport_size_changed() -> void:
+	_size_changed_count += 1
 
 
 func _build_scene() -> void:
@@ -242,6 +256,25 @@ void fragment() {
 	post_process.material = post_material
 	post_layer.add_child(post_process)
 
+	# These intentionally asymmetric markers are rendered after the fixture's
+	# SCREEN_TEXTURE post-process. They make R/B channel swaps and vertical or
+	# horizontal flips visible in both pre-blit and final-output captures.
+	var calibration_layer := CanvasLayer.new()
+	calibration_layer.layer = 200
+	add_child(calibration_layer)
+	var red_marker := ColorRect.new()
+	red_marker.position = Vector2(5.0, 7.0)
+	red_marker.size = Vector2(17.0, 11.0)
+	red_marker.color = Color(1.0, 0.0, 0.0, 1.0)
+	red_marker.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	calibration_layer.add_child(red_marker)
+	var blue_marker := ColorRect.new()
+	blue_marker.position = Vector2(WIDTH - 29.0, HEIGHT - 21.0)
+	blue_marker.size = Vector2(23.0, 13.0)
+	blue_marker.color = Color(0.0, 0.0, 1.0, 1.0)
+	blue_marker.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	calibration_layer.add_child(blue_marker)
+
 
 func _emit_deterministic_particles() -> void:
 	var flags := (
@@ -263,6 +296,7 @@ func _emit_deterministic_particles() -> void:
 
 func _run_validation() -> void:
 	var failures: Array[String] = []
+	var readiness_failures: Array[String] = []
 	var directory_error := DirAccess.make_dir_recursive_absolute(_output_dir)
 	if directory_error != OK:
 		failures.append("unable to create output directory: %s (%d)" % [_output_dir, directory_error])
@@ -278,6 +312,10 @@ func _run_validation() -> void:
 		failures.append("main RenderingDevice returned a zero logical-device handle")
 	if renderer.rendering_device_present and renderer.command_queue_handle == 0:
 		failures.append("main RenderingDevice returned a zero command-queue handle")
+	if _requested_mode == "offscreen" and renderer.display_server != "macos-offscreen":
+		failures.append("offscreen fixture did not select macos-offscreen DisplayServer: %s" % renderer.display_server)
+	if _requested_mode == "window" and renderer.display_server == "macos-offscreen":
+		failures.append("window fixture unexpectedly selected macos-offscreen DisplayServer")
 
 	var compute := _run_compute_validation()
 	if not compute.passed:
@@ -293,18 +331,37 @@ func _run_validation() -> void:
 		failures.append("GPU particles did not report a non-empty capture rectangle")
 
 	await RenderingServer.frame_post_draw
-	var image_result := _save_root_viewport()
-	if not image_result.passed:
-		failures.append("viewport validation failed: %s" % image_result.failure)
+	var pre_final_blit := _save_root_viewport()
+	if not pre_final_blit.passed:
+		failures.append("pre-final-blit viewport validation failed: %s" % pre_final_blit.failure)
+
+	var final_output: Dictionary = await _capture_final_output(renderer.display_server)
+	if renderer.display_server == "macos-offscreen":
+		if final_output.status == "not_ready":
+			readiness_failures.append(final_output.failure)
+		elif not final_output.passed:
+			failures.append("final logical-screen validation failed: %s" % final_output.failure)
+	elif final_output.status != "not_applicable":
+		failures.append("normal-window fixture attempted a physical screen capture")
+
+	var status := "pass"
+	var exit_code := 0
+	if not failures.is_empty():
+		status = "fail"
+		exit_code = 1
+	elif not readiness_failures.is_empty():
+		status = "final_output_not_ready"
+		exit_code = 2
 
 	var result := {
-		"schema_version": 1,
+		"schema_version": 2,
 		"event": "gpu_fixture_result",
-		"passed": failures.is_empty(),
-		"status": "pass" if failures.is_empty() else "fail",
+		"passed": status == "pass",
+		"status": status,
 		"requested_mode": _requested_mode,
 		"output_dir": _output_dir,
 		"failures": failures,
+		"readiness_failures": readiness_failures,
 		"renderer": renderer,
 		"compute": compute,
 		"features": {
@@ -321,10 +378,11 @@ func _run_validation() -> void:
 				"capture_rect": _rect_to_array(particle_rect),
 			},
 		},
-		"image": image_result,
+		"pre_final_blit": pre_final_blit,
+		"final_output": final_output,
 	}
 	_write_result(result)
-	get_tree().quit(0 if failures.is_empty() else 1)
+	get_tree().quit(exit_code)
 
 
 func _collect_renderer_information() -> Dictionary:
@@ -446,28 +504,264 @@ func _free_compute_resources(rd: RenderingDevice, uniform_set: RID, pipeline: RI
 
 
 func _save_root_viewport() -> Dictionary:
+	var image := get_viewport().get_texture().get_image()
+	return _save_rgba8_capture(
+		image,
+		"viewport_pre_final_blit",
+		"root_viewport_pre_final_blit",
+		"pre_final_compositor_blit",
+		Vector2i(WIDTH, HEIGHT),
+		"render_target_color_space_not_exposed",
+	)
+
+
+func _capture_final_output(display_server_name: String) -> Dictionary:
+	if display_server_name != "macos-offscreen":
+		return {
+			"schema_version": CAPTURE_SCHEMA_VERSION,
+			"capture_schema": "godot_macos_gpu_final_output_v1",
+			"capture_source": "not_applicable_normal_window",
+			"capture_api": "DisplayServer.screen_get_image",
+			"stage": "post_final_compositor_blit",
+			"attempted": false,
+			"passed": true,
+			"status": "not_applicable",
+			"failure": "normal macOS screen_get_image is a physical-screen screenshot and is intentionally not called",
+			"color_space": _final_output_color_space_metadata(),
+			"resize_validation": { "requested": _validate_resize, "status": "not_applicable" },
+		}
+
+	var primary_image := DisplayServer.screen_get_image()
+	if primary_image == null or primary_image.is_empty():
+		return {
+			"schema_version": CAPTURE_SCHEMA_VERSION,
+			"capture_schema": "godot_macos_gpu_final_output_v1",
+			"capture_source": "display_server_logical_screen_final_output",
+			"capture_api": "DisplayServer.screen_get_image",
+			"stage": "post_final_compositor_blit",
+			"attempted": true,
+			"passed": false,
+			"status": "not_ready",
+			"failure": "macos-offscreen DisplayServer returned an empty final logical-screen image",
+			"color_space": _final_output_color_space_metadata(),
+			"resize_validation": { "requested": _validate_resize, "status": "not_run" },
+		}
+
+	var result := _save_rgba8_capture(
+		primary_image,
+		"final_screen",
+		"display_server_logical_screen_final_output",
+		"post_final_compositor_blit",
+		Vector2i(WIDTH, HEIGHT),
+		"rec709_nonlinear_srgb",
+	)
+	result.attempted = true
+	result.capture_api = "DisplayServer.screen_get_image"
+	result.color_space = _final_output_color_space_metadata()
+	if not result.passed:
+		result.status = "fail"
+		result.resize_validation = { "requested": _validate_resize, "status": "not_run" }
+		return result
+
+	await _wait_completed_frames(2)
+	var repeat_image := DisplayServer.screen_get_image()
+	var repeat := _save_rgba8_capture(
+		repeat_image,
+		"final_screen_repeat",
+		"display_server_logical_screen_final_output",
+		"post_final_compositor_blit",
+		Vector2i(WIDTH, HEIGHT),
+		"rec709_nonlinear_srgb",
+	)
+	result.repeat_capture = repeat
+	result.determinism = {
+		"comparison": "exact_rgba8_sha256",
+		"passed": repeat.passed and result.raw_sha256 == repeat.raw_sha256,
+		"primary_sha256": result.raw_sha256,
+		"repeat_sha256": repeat.raw_sha256,
+	}
+	if not repeat.passed:
+		result.passed = false
+		result.status = "fail"
+		result.failure = "repeat final-output capture failed: %s" % repeat.failure
+	elif result.raw_sha256 != repeat.raw_sha256:
+		result.passed = false
+		result.status = "fail"
+		result.failure = "final logical-screen output changed across two settled frames"
+
+	if _validate_resize and result.passed:
+		var resize_validation: Dictionary = await _run_resize_validation(result.raw_sha256)
+		result.resize_validation = resize_validation
+		if not resize_validation.passed:
+			result.passed = false
+			result.status = "fail"
+			result.failure = "final logical-screen resize validation failed: %s" % resize_validation.failure
+	else:
+		result.resize_validation = {
+			"requested": _validate_resize,
+			"status": "not_run" if not _validate_resize else "blocked_by_primary_capture",
+			"passed": not _validate_resize,
+		}
+
+	if result.passed:
+		result.status = "pass"
+	return result
+
+
+func _run_resize_validation(initial_sha256: String) -> Dictionary:
 	var result := {
+		"requested": true,
 		"passed": false,
+		"status": "fail",
+		"failure": "",
+		"generation": "not_exposed_by_DisplayServer.screen_get_image",
+		"same_size": {},
+		"resized": {},
+		"restored": {},
+	}
+
+	var no_op_callback_count := _size_changed_count
+	DisplayServer.window_set_size(Vector2i(WIDTH, HEIGHT))
+	await _wait_completed_frames(RESIZE_SETTLE_FRAMES)
+	var same_size_image := DisplayServer.screen_get_image()
+	var same_size := _save_rgba8_capture(
+		same_size_image,
+		"final_screen_same_size",
+		"display_server_logical_screen_final_output",
+		"post_final_compositor_blit",
+		Vector2i(WIDTH, HEIGHT),
+		"rec709_nonlinear_srgb",
+	)
+	same_size.size_changed_callback_delta = _size_changed_count - no_op_callback_count
+	same_size.matches_initial_sha256 = same_size.passed and same_size.raw_sha256 == initial_sha256
+	result.same_size = same_size
+	if not same_size.passed:
+		result.failure = "same-size capture failed: %s" % same_size.failure
+		return result
+	if same_size.size_changed_callback_delta != 0:
+		result.failure = "same-size window_set_size unexpectedly emitted a size_changed callback"
+		return result
+	if not same_size.matches_initial_sha256:
+		result.failure = "same-size no-op changed final-output pixels"
+		return result
+
+	var resized_wait: Dictionary = await _set_size_and_wait(Vector2i(RESIZE_WIDTH, RESIZE_HEIGHT))
+	if not resized_wait.passed:
+		result.failure = "resize to %dx%d did not settle: %s" % [RESIZE_WIDTH, RESIZE_HEIGHT, resized_wait.failure]
+		return result
+	var resized_image := DisplayServer.screen_get_image()
+	var resized := _save_rgba8_capture(
+		resized_image,
+		"final_screen_257x193",
+		"display_server_logical_screen_final_output",
+		"post_final_compositor_blit",
+		Vector2i(RESIZE_WIDTH, RESIZE_HEIGHT),
+		"rec709_nonlinear_srgb",
+	)
+	resized.wait = resized_wait
+	result.resized = resized
+	if not resized.passed:
+		result.failure = "resized capture failed: %s" % resized.failure
+		return result
+
+	var restored_wait: Dictionary = await _set_size_and_wait(Vector2i(WIDTH, HEIGHT))
+	if not restored_wait.passed:
+		result.failure = "restore to %dx%d did not settle: %s" % [WIDTH, HEIGHT, restored_wait.failure]
+		return result
+	var restored_image := DisplayServer.screen_get_image()
+	var restored := _save_rgba8_capture(
+		restored_image,
+		"final_screen_restored",
+		"display_server_logical_screen_final_output",
+		"post_final_compositor_blit",
+		Vector2i(WIDTH, HEIGHT),
+		"rec709_nonlinear_srgb",
+	)
+	restored.wait = restored_wait
+	restored.matches_initial_sha256 = restored.passed and restored.raw_sha256 == initial_sha256
+	result.restored = restored
+	if not restored.passed:
+		result.failure = "restored capture failed: %s" % restored.failure
+	elif not restored.matches_initial_sha256:
+		result.failure = "restored 320x240 final output differs from the initial capture"
+	else:
+		result.passed = true
+		result.status = "pass"
+	return result
+
+
+func _set_size_and_wait(target_size: Vector2i) -> Dictionary:
+	var callback_count_before := _size_changed_count
+	DisplayServer.window_set_size(target_size)
+	var completed_frames := 0
+	while completed_frames < RESIZE_WAIT_FRAME_LIMIT:
+		await RenderingServer.frame_post_draw
+		completed_frames += 1
+		var callback_observed := _size_changed_count > callback_count_before
+		var applied_size := DisplayServer.window_get_size()
+		if callback_observed and applied_size == target_size and completed_frames >= RESIZE_SETTLE_FRAMES:
+			return {
+				"passed": true,
+				"failure": "",
+				"target_size": [target_size.x, target_size.y],
+				"applied_size": [applied_size.x, applied_size.y],
+				"size_changed_callback_delta": _size_changed_count - callback_count_before,
+				"completed_frames": completed_frames,
+			}
+	var final_size := DisplayServer.window_get_size()
+	return {
+		"passed": false,
+		"failure": "callback or applied-size condition was not observed before frame limit",
+		"target_size": [target_size.x, target_size.y],
+		"applied_size": [final_size.x, final_size.y],
+		"size_changed_callback_delta": _size_changed_count - callback_count_before,
+		"completed_frames": completed_frames,
+	}
+
+
+func _wait_completed_frames(count: int) -> void:
+	for _frame in range(count):
+		await RenderingServer.frame_post_draw
+
+
+func _save_rgba8_capture(image: Image, stem: String, capture_source: String, stage: String, expected_size: Vector2i, expected_color_space: String) -> Dictionary:
+	var result := {
+		"schema_version": CAPTURE_SCHEMA_VERSION,
+		"capture_schema": "godot_macos_gpu_capture_v1",
+		"capture_source": capture_source,
+		"stage": stage,
+		"passed": false,
+		"status": "fail",
 		"failure": "",
 		"width": 0,
 		"height": 0,
 		"format": -1,
-		"png_path": _output_dir.path_join("frame.png"),
-		"rgba8_path": _output_dir.path_join("frame.rgba8"),
+		"source_image_format": -1,
+		"canonical_image_format": Image.FORMAT_RGBA8,
+		"canonical_format": "RGBA8",
+		"color_space": {
+			"expected": expected_color_space,
+			"reported": null,
+			"reported_by_capture_api": false,
+		},
+		"png_path": _output_dir.path_join(stem + ".png"),
+		"rgba8_path": _output_dir.path_join(stem + ".rgba8"),
 		"raw_sha256": "",
 		"raw_byte_count": 0,
 		"sample_unique_colors": 0,
 		"samples": {},
+		"calibration_pixels": {},
+		"calibration_passed": false,
 	}
-	var image := get_viewport().get_texture().get_image()
 	if image == null or image.is_empty():
-		result.failure = "root viewport image is empty"
+		result.failure = "capture image is empty"
 		return result
 	result.width = image.get_width()
 	result.height = image.get_height()
 	result.format = image.get_format()
-	if image.get_width() != WIDTH or image.get_height() != HEIGHT:
-		result.failure = "expected %dx%d, got %dx%d" % [WIDTH, HEIGHT, image.get_width(), image.get_height()]
+	result.source_image_format = image.get_format()
+	if image.get_size() != expected_size:
+		result.failure = "expected %dx%d, got %dx%d" % [expected_size.x, expected_size.y, image.get_width(), image.get_height()]
 		return result
 
 	var rgba8: Image = image.duplicate()
@@ -487,30 +781,72 @@ func _save_root_viewport() -> Dictionary:
 		return result
 
 	var sample_points := {
-		"top_left": Vector2i(8, 8),
-		"center": Vector2i(160, 120),
-		"left_object": Vector2i(112, 116),
-		"right_object": Vector2i(211, 115),
-		"shader_band": Vector2i(160, 202),
-		"particle": Vector2i(160, 52),
-		"bottom_right": Vector2i(311, 231),
+		"top_left": _scaled_capture_point(Vector2i(8, 8), expected_size),
+		"center": _scaled_capture_point(Vector2i(160, 120), expected_size),
+		"left_object": _scaled_capture_point(Vector2i(112, 116), expected_size),
+		"right_object": _scaled_capture_point(Vector2i(211, 115), expected_size),
+		"shader_band": _scaled_capture_point(Vector2i(160, 202), expected_size),
+		"particle": _scaled_capture_point(Vector2i(160, 52), expected_size),
+		"bottom_right": _scaled_capture_point(Vector2i(311, 231), expected_size),
 	}
 	for sample_name in sample_points:
 		var point: Vector2i = sample_points[sample_name]
-		result.samples[sample_name] = _color_to_rgba8(rgba8.get_pixelv(point))
+		result.samples[sample_name] = {
+			"point": [point.x, point.y],
+			"rgba8": _color_to_rgba8(rgba8.get_pixelv(point)),
+		}
+
+	var red_point := _scaled_capture_point(Vector2i(13, 12), expected_size)
+	var blue_point := _scaled_capture_point(Vector2i(302, 225), expected_size)
+	var red_rgba := _color_to_rgba8(rgba8.get_pixelv(red_point))
+	var blue_rgba := _color_to_rgba8(rgba8.get_pixelv(blue_point))
+	result.calibration_pixels = {
+		"red_top_left": { "point": [red_point.x, red_point.y], "rgba8": red_rgba },
+		"blue_bottom_right": { "point": [blue_point.x, blue_point.y], "rgba8": blue_rgba },
+	}
+	result.calibration_passed = _is_red_dominant(red_rgba) and _is_blue_dominant(blue_rgba)
 
 	var unique_colors := {}
-	for y in range(8, HEIGHT, 16):
-		for x in range(8, WIDTH, 16):
+	var step_x := maxi(1, expected_size.x / 20)
+	var step_y := maxi(1, expected_size.y / 15)
+	for y in range(step_y / 2, expected_size.y, step_y):
+		for x in range(step_x / 2, expected_size.x, step_x):
 			unique_colors[str(_color_to_rgba8(rgba8.get_pixel(x, y)))] = true
 	result.sample_unique_colors = unique_colors.size()
-	if raw_bytes.size() != WIDTH * HEIGHT * 4:
+	if raw_bytes.size() != expected_size.x * expected_size.y * 4:
 		result.failure = "unexpected RGBA8 byte count: %d" % raw_bytes.size()
 	elif unique_colors.size() < 12:
 		result.failure = "rendered image lacks expected color diversity: %d sampled colors" % unique_colors.size()
+	elif not result.calibration_passed:
+		result.failure = "asymmetric red/blue calibration pixels do not have the expected channel dominance"
 	else:
 		result.passed = true
+		result.status = "pass"
 	return result
+
+
+func _scaled_capture_point(base_point: Vector2i, size: Vector2i) -> Vector2i:
+	return Vector2i(
+		clampi(roundi(float(base_point.x) * float(size.x) / float(WIDTH)), 0, size.x - 1),
+		clampi(roundi(float(base_point.y) * float(size.y) / float(HEIGHT)), 0, size.y - 1),
+	)
+
+
+func _is_red_dominant(rgba: Array[int]) -> bool:
+	return rgba[0] >= 192 and rgba[0] >= rgba[1] + 96 and rgba[0] >= rgba[2] + 96 and rgba[3] >= 240
+
+
+func _is_blue_dominant(rgba: Array[int]) -> bool:
+	return rgba[2] >= 192 and rgba[2] >= rgba[0] + 96 and rgba[2] >= rgba[1] + 96 and rgba[3] >= 240
+
+
+func _final_output_color_space_metadata() -> Dictionary:
+	return {
+		"expected": "rec709_nonlinear_srgb",
+		"reported": null,
+		"reported_by_capture_api": false,
+		"note": "DisplayServer.screen_get_image does not expose screen color-space metadata",
+	}
 
 
 func _sha256(bytes: PackedByteArray) -> String:
