@@ -1,0 +1,248 @@
+/**************************************************************************/
+/*  cg_window_probe.mm                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace {
+
+enum Expectation {
+	EXPECT_NONE,
+	EXPECT_ANY,
+	EXPECT_ONSCREEN,
+};
+
+struct Options {
+	pid_t pid = 0;
+	int timeout_ms = 5000;
+	int interval_ms = 20;
+	Expectation expectation = EXPECT_NONE;
+};
+
+void print_usage(const char *p_program) {
+	fprintf(stderr, "Usage: %s --pid PID [--timeout-ms N] [--interval-ms N] [--expect none|any|onscreen]\n", p_program);
+}
+
+bool parse_positive_int(const char *p_value, int &r_value) {
+	char *end = nullptr;
+	long value = strtol(p_value, &end, 10);
+	if (end == p_value || *end != '\0' || value <= 0 || value > INT_MAX) {
+		return false;
+	}
+	r_value = static_cast<int>(value);
+	return true;
+}
+
+bool parse_options(int p_argc, char **p_argv, Options &r_options) {
+	for (int i = 1; i < p_argc; i++) {
+		const char *argument = p_argv[i];
+		if (strcmp(argument, "--pid") == 0 && i + 1 < p_argc) {
+			int value = 0;
+			if (!parse_positive_int(p_argv[++i], value)) {
+				return false;
+			}
+			r_options.pid = static_cast<pid_t>(value);
+		} else if (strcmp(argument, "--timeout-ms") == 0 && i + 1 < p_argc) {
+			if (!parse_positive_int(p_argv[++i], r_options.timeout_ms)) {
+				return false;
+			}
+		} else if (strcmp(argument, "--interval-ms") == 0 && i + 1 < p_argc) {
+			if (!parse_positive_int(p_argv[++i], r_options.interval_ms)) {
+				return false;
+			}
+		} else if (strcmp(argument, "--expect") == 0 && i + 1 < p_argc) {
+			const char *value = p_argv[++i];
+			if (strcmp(value, "none") == 0) {
+				r_options.expectation = EXPECT_NONE;
+			} else if (strcmp(value, "any") == 0) {
+				r_options.expectation = EXPECT_ANY;
+			} else if (strcmp(value, "onscreen") == 0) {
+				r_options.expectation = EXPECT_ONSCREEN;
+			} else {
+				return false;
+			}
+		} else if (strcmp(argument, "--help") == 0 || strcmp(argument, "-h") == 0) {
+			print_usage(p_argv[0]);
+			exit(0);
+		} else {
+			return false;
+		}
+	}
+	return r_options.pid > 0 && r_options.interval_ms <= r_options.timeout_ms;
+}
+
+bool windows_for_pid(CGWindowListOption p_options, pid_t p_pid, std::vector<uint32_t> &r_window_ids) {
+	CFArrayRef window_info_ref = CGWindowListCopyWindowInfo(p_options, kCGNullWindowID);
+	if (window_info_ref == nullptr) {
+		return false;
+	}
+	NSArray<NSDictionary *> *window_info = CFBridgingRelease(window_info_ref);
+	for (NSDictionary *entry in window_info) {
+		NSNumber *owner_pid = entry[(__bridge NSString *)kCGWindowOwnerPID];
+		if (owner_pid == nil || owner_pid.intValue != p_pid) {
+			continue;
+		}
+		NSNumber *window_number = entry[(__bridge NSString *)kCGWindowNumber];
+		if (window_number != nil) {
+			r_window_ids.push_back(window_number.unsignedIntValue);
+		}
+	}
+	std::sort(r_window_ids.begin(), r_window_ids.end());
+	r_window_ids.erase(std::unique(r_window_ids.begin(), r_window_ids.end()), r_window_ids.end());
+	return true;
+}
+
+void append_unique(std::vector<uint32_t> &r_destination, const std::vector<uint32_t> &p_source) {
+	for (uint32_t id : p_source) {
+		if (std::find(r_destination.begin(), r_destination.end(), id) == r_destination.end()) {
+			r_destination.push_back(id);
+		}
+	}
+}
+
+NSArray<NSNumber *> *number_array(const std::vector<uint32_t> &p_values) {
+	NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:p_values.size()];
+	for (uint32_t value : p_values) {
+		[result addObject:@(value)];
+	}
+	return result;
+}
+
+void write_json(NSDictionary *p_result) {
+	NSError *error = nil;
+	NSData *data = [NSJSONSerialization dataWithJSONObject:p_result options:0 error:&error];
+	if (data == nil) {
+		fprintf(stderr, "Unable to encode result JSON: %s\n", error.localizedDescription.UTF8String);
+		return;
+	}
+	fwrite(data.bytes, 1, data.length, stdout);
+	fputc('\n', stdout);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+	@autoreleasepool {
+		Options options;
+		if (!parse_options(argc, argv, options)) {
+			print_usage(argv[0]);
+			return 64;
+		}
+
+		using Clock = std::chrono::steady_clock;
+		const Clock::time_point start = Clock::now();
+		const Clock::time_point deadline = start + std::chrono::milliseconds(options.timeout_ms);
+		std::vector<uint32_t> ever_all_window_ids;
+		std::vector<uint32_t> ever_onscreen_window_ids;
+		int samples = 0;
+		int max_all_count = 0;
+		int max_onscreen_count = 0;
+		bool query_failed = false;
+		bool saw_window = false;
+		bool saw_onscreen_window = false;
+		const char *stop_reason = "timeout";
+
+		do {
+			std::vector<uint32_t> all_window_ids;
+			std::vector<uint32_t> onscreen_window_ids;
+			bool all_ok = windows_for_pid(kCGWindowListOptionAll, options.pid, all_window_ids);
+			bool onscreen_ok = windows_for_pid(kCGWindowListOptionOnScreenOnly, options.pid, onscreen_window_ids);
+			samples++;
+			if (!all_ok || !onscreen_ok) {
+				query_failed = true;
+				stop_reason = "query_error";
+				break;
+			}
+
+			max_all_count = std::max(max_all_count, static_cast<int>(all_window_ids.size()));
+			max_onscreen_count = std::max(max_onscreen_count, static_cast<int>(onscreen_window_ids.size()));
+			append_unique(ever_all_window_ids, all_window_ids);
+			append_unique(ever_onscreen_window_ids, onscreen_window_ids);
+			saw_window = saw_window || !all_window_ids.empty();
+			saw_onscreen_window = saw_onscreen_window || !onscreen_window_ids.empty();
+
+			if (options.expectation == EXPECT_NONE && saw_window) {
+				stop_reason = "unexpected_window";
+				break;
+			}
+			if (options.expectation == EXPECT_ANY && saw_window) {
+				stop_reason = "expected_window_seen";
+				break;
+			}
+			if (options.expectation == EXPECT_ONSCREEN && saw_onscreen_window) {
+				stop_reason = "expected_onscreen_window_seen";
+				break;
+			}
+
+			std::this_thread::sleep_for(std::chrono::milliseconds(options.interval_ms));
+		} while (Clock::now() < deadline);
+
+		std::sort(ever_all_window_ids.begin(), ever_all_window_ids.end());
+		std::sort(ever_onscreen_window_ids.begin(), ever_onscreen_window_ids.end());
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+		const bool matched = !query_failed && ((options.expectation == EXPECT_NONE && !saw_window) || (options.expectation == EXPECT_ANY && saw_window) || (options.expectation == EXPECT_ONSCREEN && saw_onscreen_window));
+		NSString *expectation_name = @"none";
+		if (options.expectation == EXPECT_ANY) {
+			expectation_name = @"any";
+		} else if (options.expectation == EXPECT_ONSCREEN) {
+			expectation_name = @"onscreen";
+		}
+
+		NSDictionary *result = @{
+			@"schema_version" : @1,
+			@"tool" : @"cg_window_probe",
+			@"pid" : @(options.pid),
+			@"expectation" : expectation_name,
+			@"matched" : @(matched),
+			@"samples" : @(samples),
+			@"elapsed_ms" : @(elapsed_ms),
+			@"stop_reason" : [NSString stringWithUTF8String:stop_reason],
+			@"max_all_window_count" : @(max_all_count),
+			@"max_onscreen_window_count" : @(max_onscreen_count),
+			@"ever_all_window_ids" : number_array(ever_all_window_ids),
+			@"ever_onscreen_window_ids" : number_array(ever_onscreen_window_ids),
+			@"query_failed" : @(query_failed),
+		};
+		write_json(result);
+		if (query_failed) {
+			return 3;
+		}
+		return matched ? 0 : 2;
+	}
+}

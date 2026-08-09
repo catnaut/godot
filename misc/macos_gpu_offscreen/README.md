@@ -1,0 +1,122 @@
+# macOS native-window probes
+
+These development-only tools provide two independent checks for the strict
+macOS GPU offscreen invariant: the target process must not initialize an
+`NSWindow`/`NSPanel`, and WindowServer must never publish a window owned by its
+PID. They do not change Godot engine behavior and do not hide or minimize any
+window.
+
+The probes are intended for unsigned local DEV/integration binaries. They use
+only the macOS SDK, system Clang, CoreGraphics, AppKit, Foundation, and the
+Python standard library. PyObjC, a virtual display, and GUI automation are not
+required.
+
+## Build
+
+```sh
+GODOT_WINDOW_PROBE_BUILD_DIR=/private/tmp/godot-window-probe \
+  misc/macos_gpu_offscreen/build_window_probe.sh
+```
+
+This creates:
+
+- `libgodot_nswindow_probe.dylib`, a `DYLD_INSERT_LIBRARIES` probe installed
+  before `main()`;
+- `cg_window_probe`, a PID-filtered `CGWindowListCopyWindowInfo` poller.
+
+The injected library hooks `NSWindow` and `NSPanel` initializers (`init`,
+`initWithCoder:`, both public content-rectangle variants, and
+`initWithWindowRef:` when present). Nested initializer delegation is counted
+once. It writes JSON Lines immediately and supports two modes:
+
+- `count`: record calls and continue, used to prove that the positive control
+  is observable;
+- `abort`: write the event, print a backtrace, and call `_exit(86)` before the
+  initializer proceeds.
+
+The CoreGraphics poller makes separate `kCGWindowListOptionAll` and
+`kCGWindowListOptionOnScreenOnly` queries. Its one-line JSON result reports
+maximum counts and every observed WindowServer window ID for the PID. The
+strict assertion uses the `all` count, so hidden, minimized, and off-screen
+entries are failures too. `--expect any` accepts any all-list entry, while
+`--expect onscreen` waits for an entry in the onscreen query.
+
+## Run one command
+
+The runner starts the child in its own process group, runs both probes, emits a
+single machine-readable JSON result, and guarantees TERM/KILL cleanup on an
+observation or execution timeout. A tested project should normally exit by
+itself before `--timeout`; a runner-terminated child is reported as a failure.
+
+```sh
+python3 misc/macos_gpu_offscreen/run_window_probe.py \
+  --dylib /private/tmp/godot-window-probe/libgodot_nswindow_probe.dylib \
+  --cg-probe /private/tmp/godot-window-probe/cg_window_probe \
+  --guard-mode abort \
+  --initializer-expectation zero \
+  --window-expectation none \
+  --cwd /path/to/self-terminating-project \
+  --timeout 10 \
+  -- /path/to/godot --gpu-offscreen
+```
+
+For diagnostics, use `--guard-mode count`. Either check can be used by itself
+with `--initializer-expectation ignore`/no `--dylib` or
+`--window-expectation ignore`/no `--cg-probe`.
+
+The low-level external poller is independently usable:
+
+```sh
+/private/tmp/godot-window-probe/cg_window_probe \
+  --pid 12345 --expect none --timeout-ms 5000 --interval-ms 20
+```
+
+## Positive and negative controls
+
+Run all controls against an existing local Godot DEV/template binary:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_controls.py \
+  --godot /path/to/godot.macos.template_debug.arm64 \
+  --build-dir /private/tmp/godot-window-probe
+```
+
+The suite requires all of the following:
+
+1. `--version` initializes zero windows and owns zero WindowServer entries.
+2. `--help` initializes zero windows and owns zero WindowServer entries.
+3. The included ordinary project initializes at least one window and is seen
+   by both the all and onscreen WindowServer polls.
+4. The same ordinary project exits with code 86 when the abort guard is used.
+
+The fixture creates a normal visible Godot window and exits after 1.5 seconds.
+It is a probe positive control, not an implementation technique for offscreen
+mode. Export templates compiled with path overrides disabled can prefer a
+project/PCK beside the executable over the fixture working directory. Such a
+binary is still a valid native-window positive control, but use an editor/DEV
+binary that honors the working directory when the exact included fixture must
+be exercised.
+
+## Platform limitations
+
+- macOS can strip or reject `DYLD_INSERT_LIBRARIES` for platform binaries,
+  hardened-runtime binaries, or binaries enforcing library validation. The
+  runner requires a `probe_ready` record and fails clearly when injection did
+  not occur. Use an unsigned/local integration build or a test signing setup
+  that permits injection; do not weaken production signing.
+- Method replacement is installed before Godot's `main()`, but it cannot
+  observe an `NSWindow` created by an earlier image initializer. The independent
+  WindowServer poller reduces this blind spot. The base-class hooks also cannot
+  force a third-party subclass override to call `super`; its resulting native
+  window is still visible to the external poller.
+- `CGWindowListCopyWindowInfo` is intentionally used because the contract
+  requires all WindowServer entries, not pixels. On macOS versions that limit
+  this API, a null query is an error rather than a zero-window result. Window
+  titles are not read, and Screen Recording permission is normally unnecessary
+  for PID/window-number metadata. Some command sandboxes block WindowServer
+  access entirely; run this integration check in the logged-in macOS session.
+- Polling cannot prove the absence of an entry whose entire lifetime falls
+  between samples. The in-process guard covers Godot/AppKit initializer paths;
+  reduce `--poll-interval-ms` for stress runs.
+- The tools prove native-window absence only. Metal Surface, swapchain,
+  drawable, and present counters are separate engine instrumentation gates.
