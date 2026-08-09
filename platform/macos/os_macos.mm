@@ -32,6 +32,7 @@
 
 #import "dir_access_macos.h"
 #import "display_server_macos.h"
+#include "display_server_macos_offscreen.h"
 #import "godot_application.h"
 #import "godot_application_delegate.h"
 
@@ -1312,9 +1313,7 @@ void OS_MacOS_Offscreen::run() {
 
 OS_MacOS_Offscreen::OS_MacOS_Offscreen(const char *p_execpath, int p_argc, char **p_argv) :
 		OS_MacOS(p_execpath, p_argc, p_argv, false) {
-	// The macos-offscreen DisplayServer is registered by its implementation
-	// package. Keeping the regular macos driver unregistered is the fail-closed
-	// boundary that prevents fallback from creating an NSWindow.
+	DisplayServerMacOSOffscreen::register_offscreen_driver();
 }
 
 // MARK: - OS_MacOS_Embedded
