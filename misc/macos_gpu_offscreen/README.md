@@ -6,6 +6,10 @@ readback, and comparison runner are documented in
 [GPU_FIXTURE.md](GPU_FIXTURE.md). The tools below provide the independent
 native-window probes used alongside that GPU fixture.
 
+The four/eight-process shared-cache, isolated-cache, WindowServer, activation,
+Metal-diagnostic, and deterministic-output stress gate is documented in
+[CONCURRENCY_STRESS.md](CONCURRENCY_STRESS.md).
+
 The final compositor output readback boundary, normal-window reference capture,
 and resize/parity validation contract are documented in
 [READBACK_PARITY_AUDIT.md](READBACK_PARITY_AUDIT.md). The runner's strict
@@ -51,10 +55,12 @@ once. It writes JSON Lines immediately and supports two modes:
 
 The CoreGraphics poller makes separate `kCGWindowListOptionAll` and
 `kCGWindowListOptionOnScreenOnly` queries. Its one-line JSON result reports
-maximum counts and every observed WindowServer window ID for the PID. The
-strict assertion uses the `all` count, so hidden, minimized, and off-screen
-entries are failures too. `--expect any` accepts any all-list entry, while
-`--expect onscreen` waits for an entry in the onscreen query.
+maximum counts and every observed WindowServer window ID for the PID. It also
+samples the target's AppKit activation policy and active state plus the
+workspace's frontmost PID without mutating any of them. The strict assertion
+uses the `all` count, so hidden, minimized, and off-screen entries are failures
+too. `--expect any` accepts any all-list entry, while `--expect onscreen` waits
+for an entry in the onscreen query.
 
 ## Run one command
 

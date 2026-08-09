@@ -28,12 +28,14 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -144,6 +146,20 @@ NSArray<NSNumber *> *number_array(const std::vector<uint32_t> &p_values) {
 	return result;
 }
 
+NSArray<NSNumber *> *integer_array(const std::vector<int> &p_values) {
+	NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:p_values.size()];
+	for (int value : p_values) {
+		[result addObject:@(value)];
+	}
+	return result;
+}
+
+void append_unique(std::vector<int> &r_destination, int p_value) {
+	if (std::find(r_destination.begin(), r_destination.end(), p_value) == r_destination.end()) {
+		r_destination.push_back(p_value);
+	}
+}
+
 void write_json(NSDictionary *p_result) {
 	NSError *error = nil;
 	NSData *data = [NSJSONSerialization dataWithJSONObject:p_result options:0 error:&error];
@@ -176,6 +192,12 @@ int main(int argc, char **argv) {
 		bool query_failed = false;
 		bool saw_window = false;
 		bool saw_onscreen_window = false;
+		bool saw_running_application = false;
+		bool ever_active = false;
+		bool ever_frontmost = false;
+		std::vector<int> activation_policies;
+		pid_t initial_frontmost_pid = 0;
+		pid_t final_frontmost_pid = 0;
 		const char *stop_reason = "timeout";
 
 		do {
@@ -197,6 +219,20 @@ int main(int argc, char **argv) {
 			saw_window = saw_window || !all_window_ids.empty();
 			saw_onscreen_window = saw_onscreen_window || !onscreen_window_ids.empty();
 
+			NSRunningApplication *target_application = [NSRunningApplication runningApplicationWithProcessIdentifier:options.pid];
+			if (target_application != nil) {
+				saw_running_application = true;
+				ever_active = ever_active || target_application.active;
+				append_unique(activation_policies, static_cast<int>(target_application.activationPolicy));
+			}
+			NSRunningApplication *frontmost_application = NSWorkspace.sharedWorkspace.frontmostApplication;
+			const pid_t frontmost_pid = frontmost_application != nil ? frontmost_application.processIdentifier : 0;
+			if (samples == 1) {
+				initial_frontmost_pid = frontmost_pid;
+			}
+			final_frontmost_pid = frontmost_pid;
+			ever_frontmost = ever_frontmost || frontmost_pid == options.pid;
+
 			if (options.expectation == EXPECT_NONE && saw_window) {
 				stop_reason = "unexpected_window";
 				break;
@@ -210,11 +246,22 @@ int main(int argc, char **argv) {
 				break;
 			}
 
+			// The supervising runner polls and reaps the child. Once the PID no
+			// longer exists, no later window or activation event can be observed.
+			// Ending here avoids forcing a successful short-lived fixture to wait
+			// for the full probe timeout.
+			errno = 0;
+			if (kill(options.pid, 0) != 0 && errno == ESRCH) {
+				stop_reason = "pid_exited";
+				break;
+			}
+
 			std::this_thread::sleep_for(std::chrono::milliseconds(options.interval_ms));
 		} while (Clock::now() < deadline);
 
 		std::sort(ever_all_window_ids.begin(), ever_all_window_ids.end());
 		std::sort(ever_onscreen_window_ids.begin(), ever_onscreen_window_ids.end());
+		std::sort(activation_policies.begin(), activation_policies.end());
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
 		const bool matched = !query_failed && ((options.expectation == EXPECT_NONE && !saw_window) || (options.expectation == EXPECT_ANY && saw_window) || (options.expectation == EXPECT_ONSCREEN && saw_onscreen_window));
 		NSString *expectation_name = @"none";
@@ -238,6 +285,12 @@ int main(int argc, char **argv) {
 			@"ever_all_window_ids" : number_array(ever_all_window_ids),
 			@"ever_onscreen_window_ids" : number_array(ever_onscreen_window_ids),
 			@"query_failed" : @(query_failed),
+			@"running_application_observed" : @(saw_running_application),
+			@"ever_active" : @(ever_active),
+			@"ever_frontmost" : @(ever_frontmost),
+			@"activation_policies" : integer_array(activation_policies),
+			@"initial_frontmost_pid" : @(initial_frontmost_pid),
+			@"final_frontmost_pid" : @(final_frontmost_pid),
 		};
 		write_json(result);
 		if (query_failed) {

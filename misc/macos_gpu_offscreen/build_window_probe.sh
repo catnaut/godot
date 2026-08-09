@@ -25,6 +25,7 @@ mkdir -p "$BUILD_DIR"
 	-fobjc-arc \
 	-isysroot "$SDK_PATH" \
 	-Wall -Wextra -Werror -Wno-deprecated-declarations \
+	-framework AppKit \
 	-framework CoreGraphics \
 	-framework Foundation \
 	"$SCRIPT_DIR/cg_window_probe.mm" \
