@@ -79,6 +79,27 @@ public:
 
 	typedef void (*InvalidationCallback)(void *);
 
+	// RenderingDevice role and presentation are deliberately independent. A
+	// main renderer may have no present window (for example, a texture-only
+	// offscreen renderer), while legacy callers may still initialize a local
+	// device against a window.
+	struct InitializationOptions {
+		enum class DeviceRole {
+			LOCAL,
+			MAIN,
+		};
+
+		DeviceRole device_role = DeviceRole::LOCAL;
+		DisplayServerEnums::WindowID present_window = DisplayServerEnums::INVALID_WINDOW_ID;
+
+		static InitializationOptions make_main_device(DisplayServerEnums::WindowID p_present_window = DisplayServerEnums::INVALID_WINDOW_ID) {
+			InitializationOptions options;
+			options.device_role = DeviceRole::MAIN;
+			options.present_window = p_present_window;
+			return options;
+		}
+	};
+
 private:
 	static RenderingDevice *singleton;
 
@@ -87,7 +108,7 @@ private:
 	RenderingContextDriver::Device device;
 
 	bool local_device_processing = false;
-	bool is_main_instance = false;
+	bool explicit_submit_allowed = true;
 
 protected:
 	static void _bind_methods();
@@ -1890,6 +1911,7 @@ public:
 
 public:
 	Error initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window = DisplayServerEnums::INVALID_WINDOW_ID);
+	Error initialize(RenderingContextDriver *p_context, const InitializationOptions &p_options);
 	void finalize();
 
 	void _set_max_fps(int p_max_fps);

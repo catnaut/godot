@@ -96,6 +96,7 @@ Error RenderingContextDriverMetal::initialize() {
 	}
 
 	metal_device = MTL::CreateSystemDefaultDevice();
+	ERR_FAIL_NULL_V_MSG(metal_device, ERR_CANT_CREATE, "Metal could not find a system GPU device.");
 #if TARGET_OS_OSX
 	if (__builtin_available(macOS 13.3, *)) {
 		metal_device->setShouldMaximizeConcurrentCompilation(true);
