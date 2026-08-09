@@ -140,9 +140,10 @@ The stable `godot_metal_runtime_diagnostics_v1` object is written to stderr.
 It includes an explicit Metal context status plus thread-safe cumulative counts
 for context window and Surface creation, layer-backed Surface kinds, swapchain
 creation/acquisition, `CAMetalLayer::nextDrawable()`, both Metal present API
-paths, actual drawable-presented callbacks, and execute-and-present calls. The
-counter names describe API events rather than inferring whether a process is in
-GPU offscreen mode. Multiple logical windows accumulate in the same report.
+paths, actual drawable-presented callbacks, total command-queue submissions,
+and swapchain-bearing execute-and-present calls. The counter names describe API
+events rather than inferring whether a process is in GPU offscreen mode.
+Multiple logical windows accumulate in the same report.
 
 Diagnostics are disabled unless `GODOT_MTL_DIAGNOSTICS` is exactly `1`; the
 default path emits nothing and does not attach drawable callbacks. The report
@@ -161,8 +162,10 @@ The script requires default `--version` to remain silent, diagnostic `--help`
 and `--version` to report `not_initialized` with all-zero counters, and the
 ordinary Forward+ window fixture to exercise a layer-backed Surface,
 `nextDrawable`, a present API path, a presented callback, and a swapchain-bearing
-execute-and-present call. This ordinary visible project is only a positive
-control for observability.
+execute-and-present call. The same project in strict GPU offscreen mode must
+initialize Metal and submit command buffers while every Surface, drawable,
+swapchain, and presentation counter remains zero. The ordinary visible project
+is only a positive control for observability.
 
 On macOS 26 or newer, prefix the command with
 `GODOT_MTL_FORCE_BARRIERS=1` to exercise the alternative path where

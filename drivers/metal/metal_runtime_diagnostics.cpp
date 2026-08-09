@@ -126,6 +126,7 @@ const char *MetalRuntimeDiagnostics::counter_name(Counter p_counter) {
 		"metal_command_buffer_present_drawable_calls",
 		"metal_drawable_present_calls",
 		"metal_drawable_presented_callbacks",
+		"metal_command_queue_execute_calls_total",
 		"metal_command_queue_execute_and_present_calls",
 		"metal_command_queue_execute_and_present_swap_chain_arguments",
 	};

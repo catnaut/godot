@@ -78,6 +78,7 @@ TEST_CASE("[Metal][macOS] Runtime diagnostic JSON has stable names and values") 
 	CHECK(json.rfind("{\"schema\":\"godot_metal_runtime_diagnostics_v1\",\"context_status\":\"initialized\"", 0) == 0);
 	CHECK(json.back() == '}');
 	CHECK(json.find('\n') == std::string::npos);
+	CHECK(std::string(MetalRuntimeDiagnostics::counter_name(MetalRuntimeDiagnostics::METAL_COMMAND_QUEUE_EXECUTE_CALLS_TOTAL)) == "metal_command_queue_execute_calls_total");
 
 	for (uint32_t i = 0; i < MetalRuntimeDiagnostics::COUNTER_MAX; i++) {
 		const uint64_t expected = snapshot.counters[i];

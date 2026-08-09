@@ -100,6 +100,7 @@ def require_positive_report(report: dict[str, Any]) -> None:
         "metal_present_requests_enqueued",
         "metal_present_api_calls",
         "metal_drawable_presented_callbacks",
+        "metal_command_queue_execute_calls_total",
         "metal_command_queue_execute_and_present_calls",
         "metal_command_queue_execute_and_present_swap_chain_arguments",
     )
@@ -111,6 +112,44 @@ def require_positive_report(report: dict[str, Any]) -> None:
     completion_calls = report.get("metal_drawable_present_calls", 0)
     if direct_calls + completion_calls <= 0:
         raise RuntimeError("windowed Metal control exercised neither present API path")
+
+
+def require_offscreen_report(report: dict[str, Any]) -> None:
+    if report.get("context_status") != "initialized":
+        raise RuntimeError(f"offscreen Metal control has an unexpected context status: {report}")
+    if report.get("metal_context_initialize_failures") != 0:
+        raise RuntimeError(f"offscreen Metal control reported initialization failures: {report}")
+    if report.get("metal_command_queue_execute_calls_total", 0) <= 0:
+        raise RuntimeError(f"offscreen Metal control did not submit GPU work: {report}")
+
+    presentation_counters = (
+        "rendering_context_window_create_calls",
+        "metal_surface_create_calls",
+        "metal_layer_backed_surface_create_calls",
+        "metal_surface_layer_create_calls",
+        "metal_legacy_offscreen_surface_create_calls",
+        "metal_swap_chain_create_calls",
+        "metal_swap_chain_acquire_framebuffer_calls",
+        "metal_layer_next_drawable_calls",
+        "metal_layer_next_drawable_successes",
+        "metal_surface_present_calls",
+        "metal_surface_next_drawable_calls",
+        "metal_surface_next_drawable_successes",
+        "metal_present_requests_enqueued",
+        "metal_present_api_calls",
+        "metal_command_buffer_present_drawable_calls",
+        "metal_drawable_present_calls",
+        "metal_drawable_presented_callbacks",
+        "metal_command_queue_execute_and_present_calls",
+        "metal_command_queue_execute_and_present_swap_chain_arguments",
+    )
+    nonzero = {
+        key: report.get(key)
+        for key in presentation_counters
+        if report.get(key, 0) != 0
+    }
+    if nonzero:
+        raise RuntimeError(f"offscreen Metal control entered presentation paths: {nonzero}")
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -161,9 +200,24 @@ def main() -> int:
             arguments.timeout,
             True,
         )
+        offscreen, offscreen_reports = run_command(
+            control_godot,
+            [
+                "--gpu-offscreen",
+                "--rendering-method",
+                "forward_plus",
+                "--rendering-driver",
+                "metal",
+            ],
+            arguments.timeout,
+            True,
+        )
     require_success("windowed Metal control", positive)
     positive_report = require_one_report("windowed Metal control", reports)
     require_positive_report(positive_report)
+    require_success("offscreen Metal control", offscreen)
+    offscreen_report = require_one_report("offscreen Metal control", offscreen_reports)
+    require_offscreen_report(offscreen_report)
 
     print(
         json.dumps(
@@ -173,6 +227,7 @@ def main() -> int:
                 "negative_context_status": {
                     name: report["context_status"] for name, report in negative_reports.items()
                 },
+                "offscreen": offscreen_report,
                 "positive": positive_report,
             },
             separators=(",", ":"),
