@@ -35,6 +35,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/image.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -5357,38 +5358,177 @@ uint32_t RenderingDevice::_get_swap_chain_desired_count() const {
 	return MAX(2U, uint32_t(GLOBAL_GET_CACHED(uint32_t, "rendering/rendering_device/vsync/swapchain_image_count")));
 }
 
+bool RenderingDevice::_screen_is_valid_offscreen_size(const Size2i &p_size) {
+	return p_size.x > 0 && p_size.y > 0;
+}
+
+RenderingDevice::DataFormat RenderingDevice::_screen_get_offscreen_format() {
+	return DATA_FORMAT_B8G8R8A8_UNORM;
+}
+
+RenderingDevice::ColorSpace RenderingDevice::_screen_get_offscreen_color_space() {
+	return COLOR_SPACE_REC709_NONLINEAR_SRGB;
+}
+
+BitField<RenderingDevice::TextureUsageBits> RenderingDevice::_screen_get_offscreen_texture_usage() {
+	return TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+}
+
+Error RenderingDevice::_screen_allocate_offscreen_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer) {
+	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size must be positive.");
+
+	const BitField<TextureUsageBits> usage = _screen_get_offscreen_texture_usage();
+	const DataFormat format = _screen_get_offscreen_format();
+	ERR_FAIL_COND_V_MSG(!texture_is_format_supported_for_usage(format, usage), ERR_UNAVAILABLE, "BGRA8 color-attachment readback textures are not supported by this RenderingDevice.");
+
+	TextureFormat texture_format;
+	texture_format.format = format;
+	texture_format.width = p_size.x;
+	texture_format.height = p_size.y;
+	texture_format.usage_bits = usage;
+
+	r_texture = texture_create(texture_format, TextureView());
+	if (r_texture.is_null()) {
+		return ERR_CANT_CREATE;
+	}
+
+	r_framebuffer = framebuffer_create(Vector<RID>({ r_texture }));
+	if (r_framebuffer.is_null()) {
+		free_rid(r_texture);
+		r_texture = RID();
+		return ERR_CANT_CREATE;
+	}
+
+	return OK;
+}
+
+void RenderingDevice::_screen_release_offscreen_resources(RID p_framebuffer, RID p_texture) {
+	// Framebuffers depend on their attachment textures and must be released first.
+	if (p_framebuffer.is_valid()) {
+		free_rid(p_framebuffer);
+	}
+	if (p_texture.is_valid()) {
+		free_rid(p_texture);
+	}
+}
+
 Error RenderingDevice::screen_create(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(screen_outputs.has(p_screen), ERR_CANT_CREATE, "A screen output was already created for the screen.");
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, ERR_CANT_CREATE, "A surface was not created for the screen.");
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it != screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was already created for the screen.");
-
 	RDD::SwapChainID swap_chain = driver->swap_chain_create(surface);
 	ERR_FAIL_COND_V_MSG(swap_chain.id == 0, ERR_CANT_CREATE, "Unable to create swap chain.");
 
-	screen_swap_chains[p_screen] = swap_chain;
+	ScreenOutput output;
+	output.type = ScreenOutput::Type::NATIVE_PRESENT;
+	output.swap_chain = swap_chain;
+	screen_outputs.insert(p_screen, output);
 
+	return OK;
+}
+
+Error RenderingDevice::screen_create_offscreen(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(screen_outputs.has(p_screen), ERR_CANT_CREATE, "A screen output was already created for the screen.");
+
+	RID texture;
+	RID framebuffer;
+	Error err = _screen_allocate_offscreen_resources(p_size, texture, framebuffer);
+	if (err != OK) {
+		return err;
+	}
+
+	ScreenOutput output;
+	output.type = ScreenOutput::Type::TEXTURE_OFFSCREEN;
+	output.size = p_size;
+	output.texture = texture;
+	output.framebuffer = framebuffer;
+	output.format = _screen_get_offscreen_format();
+	output.color_space = _screen_get_offscreen_color_space();
+	// Keep explicit, non-zero SDR metadata so compositor calculations never
+	// depend on a native Surface or divide by zero.
+	output.hdr_reference_luminance = 200.0f;
+	output.hdr_linear_luminance_scale = 200.0f;
+	output.output_max_linear_value = 1.0f;
+	screen_outputs.insert(p_screen, output);
+
+	return OK;
+}
+
+Error RenderingDevice::screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	_THREAD_SAFE_METHOD_
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::Iterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), ERR_DOES_NOT_EXIST, "Screen output was never created.");
+	ERR_FAIL_COND_V_MSG(it->value.type != ScreenOutput::Type::TEXTURE_OFFSCREEN, ERR_UNAVAILABLE, "Only texture-backed screen outputs can be explicitly resized.");
+	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size must be positive.");
+
+	if (it->value.size == p_size) {
+		return OK;
+	}
+
+	// Validate and allocate the replacement before disturbing the current output.
+	RID new_texture;
+	RID new_framebuffer;
+	Error err = _screen_allocate_offscreen_resources(p_size, new_texture, new_framebuffer);
+	if (err != OK) {
+		return err;
+	}
+
+	// The old texture may still be referenced by queued frames. Finish all work
+	// before atomically changing the logical output to the replacement RIDs.
+	_flush_and_stall_for_all_frames();
+
+	const RID old_texture = it->value.texture;
+	const RID old_framebuffer = it->value.framebuffer;
+	it->value.size = p_size;
+	it->value.texture = new_texture;
+	it->value.framebuffer = new_framebuffer;
+	it->value.frame_sequence = 0;
+
+	_screen_release_offscreen_resources(old_framebuffer, old_texture);
 	return OK;
 }
 
 Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
 
-	// After submitting work, acquire the swapchain image(s).
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was not created for the screen.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::Iterator output_it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(output_it == screen_outputs.end(), ERR_CANT_CREATE, "A screen output was not created for the screen.");
 
-	// Erase the framebuffer corresponding to this screen from the map in case any of the operations fail.
-	screen_framebuffers.erase(p_screen);
+	if (output_it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		// The texture is a normal tracked RD resource. Metal queue ordering and
+		// the resource tracker serialize successive frame writes, so no native
+		// acquisition or presentation bookkeeping is required.
+		bool already_written = false;
+		for (DisplayServerEnums::WindowID screen : frames[frame].offscreen_screens_written) {
+			if (screen == p_screen) {
+				already_written = true;
+				break;
+			}
+		}
+		if (!already_written) {
+			frames[frame].offscreen_screens_written.push_back(p_screen);
+		}
+		return OK;
+	}
+
+	// After submitting work, acquire the swapchain image(s).
+	const RDD::SwapChainID swap_chain = output_it->value.swap_chain;
+
+	// Erase the framebuffer corresponding to this screen in case any operation fails.
+	output_it->value.native_framebuffer = RDD::FramebufferID();
 
 	// If this frame has already queued this swap chain for presentation, we present it and remove it from the pending list.
 	uint32_t to_present_index = 0;
 	while (to_present_index < frames[frame].swap_chains_to_present.size()) {
-		if (frames[frame].swap_chains_to_present[to_present_index] == it->value) {
-			driver->command_queue_execute_and_present(present_queue, {}, {}, {}, {}, it->value);
+		if (frames[frame].swap_chains_to_present[to_present_index] == swap_chain) {
+			driver->command_queue_execute_and_present(present_queue, {}, {}, {}, {}, swap_chain);
 			frames[frame].swap_chains_to_present.remove_at(to_present_index);
 		} else {
 			to_present_index++;
@@ -5396,18 +5536,18 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	}
 
 	bool resize_required = false;
-	RDD::FramebufferID framebuffer = driver->swap_chain_acquire_framebuffer(main_queue, it->value, resize_required);
+	RDD::FramebufferID framebuffer = driver->swap_chain_acquire_framebuffer(main_queue, swap_chain, resize_required);
 	if (resize_required) {
 		// Flush everything so nothing can be using the swap chain before resizing it.
 		_flush_and_stall_for_all_frames();
 
-		Error err = driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
+		Error err = driver->swap_chain_resize(main_queue, swap_chain, _get_swap_chain_desired_count());
 		if (err != OK) {
 			// Resize is allowed to fail silently because the window can be minimized.
 			return err;
 		}
 
-		framebuffer = driver->swap_chain_acquire_framebuffer(main_queue, it->value, resize_required);
+		framebuffer = driver->swap_chain_acquire_framebuffer(main_queue, swap_chain, resize_required);
 	}
 
 	if (framebuffer.id == 0) {
@@ -5418,14 +5558,20 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	}
 
 	// Store the framebuffer that will be used next to draw to this screen.
-	screen_framebuffers[p_screen] = framebuffer;
-	frames[frame].swap_chains_to_present.push_back(it->value);
+	output_it->value.native_framebuffer = framebuffer;
+	frames[frame].swap_chains_to_present.push_back(swap_chain);
 
 	return OK;
 }
 
 int RenderingDevice::screen_get_width(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 0, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.size.x;
+	}
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
@@ -5435,6 +5581,12 @@ int RenderingDevice::screen_get_width(DisplayServerEnums::WindowID p_screen) con
 int RenderingDevice::screen_get_height(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 0, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.size.y;
+	}
+
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
 	return context->surface_get_height(surface);
@@ -5443,19 +5595,27 @@ int RenderingDevice::screen_get_height(DisplayServerEnums::WindowID p_screen) co
 int RenderingDevice::screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was not created for the screen.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 0, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return 0;
+	}
 
-	return driver->swap_chain_get_pre_rotation_degrees(it->value);
+	return driver->swap_chain_get_pre_rotation_degrees(it->value.swap_chain);
 }
 
 RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), INVALID_ID, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		// The real framebuffer format includes the attachment's copy usage and
+		// must be used for pipeline compatibility.
+		return const_cast<RenderingDevice *>(this)->framebuffer_get_format(it->value.framebuffer);
+	}
 
-	DataFormat format = driver->swap_chain_get_format(it->value);
+	DataFormat format = driver->swap_chain_get_format(it->value.swap_chain);
 	ERR_FAIL_COND_V(format == DATA_FORMAT_MAX, INVALID_ID);
 
 	AttachmentFormat attachment;
@@ -5470,10 +5630,13 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), COLOR_SPACE_MAX, "Screen was never prepared.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), COLOR_SPACE_MAX, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.color_space;
+	}
 
-	ColorSpace color_space = driver->swap_chain_get_color_space(it->value);
+	ColorSpace color_space = driver->swap_chain_get_color_space(it->value.swap_chain);
 	ERR_FAIL_COND_V_MSG(color_space == COLOR_SPACE_MAX, COLOR_SPACE_MAX, "Unknown color space.");
 	return color_space;
 }
@@ -5481,26 +5644,85 @@ RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServe
 bool RenderingDevice::screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), false, "Screen was never prepared.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), false, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return false;
+	}
 
-	return driver->swap_chain_get_hdr_output_supported(it->value);
+	return driver->swap_chain_get_hdr_output_supported(it->value.swap_chain);
+}
+
+float RenderingDevice::screen_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 0.0f, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.hdr_reference_luminance;
+	}
+	return context->window_get_hdr_output_reference_luminance(p_screen);
+}
+
+float RenderingDevice::screen_get_hdr_output_linear_luminance_scale(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 0.0f, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.hdr_linear_luminance_scale;
+	}
+	return context->window_get_hdr_output_linear_luminance_scale(p_screen);
+}
+
+float RenderingDevice::screen_get_output_max_linear_value(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), 1.0f, "Screen output was never created.");
+	if (it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return it->value.output_max_linear_value;
+	}
+	return context->window_get_output_max_linear_value(p_screen);
+}
+
+Ref<Image> RenderingDevice::screen_get_output_image(DisplayServerEnums::WindowID p_screen) {
+	ERR_RENDER_THREAD_GUARD_V(Ref<Image>());
+
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), Ref<Image>(), "Screen output was never created.");
+	ERR_FAIL_COND_V_MSG(it->value.type != ScreenOutput::Type::TEXTURE_OFFSCREEN, Ref<Image>(), "Native presentation screens do not expose an RD output texture.");
+	ERR_FAIL_COND_V_MSG(it->value.frame_sequence == 0, Ref<Image>(), "The offscreen screen output has not completed a frame yet.");
+
+	const Size2i size = it->value.size;
+	Vector<uint8_t> rgba8 = texture_get_data(it->value.texture, 0);
+	ERR_FAIL_COND_V_MSG(rgba8.size() != size.x * size.y * 4, Ref<Image>(), "Offscreen screen readback returned an unexpected byte count.");
+
+	// The parity target intentionally uses native Metal's BGRA8 screen format;
+	// normalize it for Godot Image's RGBA8 contract.
+	uint8_t *bytes = rgba8.ptrw();
+	for (int64_t i = 0; i < int64_t(size.x) * size.y; i++) {
+		SWAP(bytes[i * 4], bytes[i * 4 + 2]);
+	}
+
+	return Image::create_from_data(size.x, size.y, false, Image::FORMAT_RGBA8, rgba8);
 }
 
 Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
 
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
-	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), FAILED, "Screen was never created.");
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::Iterator it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), FAILED, "Screen output was never created.");
 
-	// Flush everything so nothing can be using the swap chain before erasing it.
+	// Flush everything so no queued work can reference either output kind.
 	_flush_and_stall_for_all_frames();
 
-	const DisplayServerEnums::WindowID screen = it->key;
-	const RDD::SwapChainID swap_chain = it->value;
-	driver->swap_chain_free(swap_chain);
-	screen_framebuffers.erase(screen);
-	screen_swap_chains.erase(screen);
+	if (it->value.type == ScreenOutput::Type::NATIVE_PRESENT) {
+		driver->swap_chain_free(it->value.swap_chain);
+	} else {
+		_screen_release_offscreen_resources(it->value.framebuffer, it->value.texture);
+	}
+	screen_outputs.erase(p_screen);
 
 	return OK;
 }
@@ -5516,12 +5738,17 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
 	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one draw/raytracing list can be active at the same time.");
 
+	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::ConstIterator output_it = screen_outputs.find(p_screen);
+	ERR_FAIL_COND_V_MSG(output_it == screen_outputs.end(), INVALID_ID, "Screen output was never created.");
+
+	if (output_it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+		return draw_list_begin(output_it->value.framebuffer, DRAW_CLEAR_COLOR_0, Vector<Color>({ p_clear_color }), 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::BLIT_PASS);
+	}
+
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
-	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator sc_it = screen_swap_chains.find(p_screen);
-	HashMap<DisplayServerEnums::WindowID, RDD::FramebufferID>::ConstIterator fb_it = screen_framebuffers.find(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
-	ERR_FAIL_COND_V_MSG(sc_it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
-	ERR_FAIL_COND_V_MSG(fb_it == screen_framebuffers.end(), INVALID_ID, "Framebuffer was never prepared.");
+	ERR_FAIL_COND_V_MSG(!output_it->value.swap_chain, INVALID_ID, "Screen swap chain was never created.");
+	ERR_FAIL_COND_V_MSG(!output_it->value.native_framebuffer, INVALID_ID, "Framebuffer was never prepared.");
 
 	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
 
@@ -5534,8 +5761,8 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	RDD::RenderPassClearValue clear_value;
 	clear_value.color = p_clear_color;
 
-	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass(sc_it->value);
-	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
+	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass(output_it->value.swap_chain);
+	draw_graph.add_draw_list_begin(render_pass, output_it->value.native_framebuffer, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
 
 	draw_graph.add_draw_list_set_viewport(viewport);
 	draw_graph.add_draw_list_set_scissor(viewport);
@@ -8201,6 +8428,14 @@ void RenderingDevice::_execute_frame(bool p_present) {
 	// used, the CPU needs to wait on the work to be completed.
 	frames[frame].fence_signaled = true;
 
+	for (DisplayServerEnums::WindowID screen : frames[frame].offscreen_screens_written) {
+		HashMap<DisplayServerEnums::WindowID, ScreenOutput>::Iterator it = screen_outputs.find(screen);
+		if (it != screen_outputs.end() && it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+			it->value.frame_sequence++;
+		}
+	}
+	frames[frame].offscreen_screens_written.clear();
+
 	if (frame_can_present) {
 		if (separate_present_queue) {
 			// Issue the presentation separately if the presentation queue is different from the main queue.
@@ -8899,6 +9134,16 @@ void RenderingDevice::finalize() {
 	// Delete everything the graph has created.
 	draw_graph.finalize();
 
+	// Texture-backed screen resources are owned by the screen abstraction, not
+	// external callers. Remove them before generic RID leak reporting.
+	for (KeyValue<DisplayServerEnums::WindowID, ScreenOutput> &it : screen_outputs) {
+		if (it.value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
+			_screen_release_offscreen_resources(it.value.framebuffer, it.value.texture);
+			it.value.framebuffer = RID();
+			it.value.texture = RID();
+		}
+	}
+
 	// Free all resources.
 	_free_rids(render_pipeline_owner, "Pipeline");
 	_free_rids(compute_pipeline_owner, "Compute");
@@ -9001,12 +9246,15 @@ void RenderingDevice::finalize() {
 	}
 	framebuffer_formats.clear();
 
-	// Delete the swap chains created for the screens.
-	for (const KeyValue<DisplayServerEnums::WindowID, RDD::SwapChainID> &it : screen_swap_chains) {
-		driver->swap_chain_free(it.value);
+	// Delete the native swap chains created for presentation screens. Texture
+	// outputs were released through ordinary RID lifetime tracking above.
+	for (const KeyValue<DisplayServerEnums::WindowID, ScreenOutput> &it : screen_outputs) {
+		if (it.value.type == ScreenOutput::Type::NATIVE_PRESENT) {
+			driver->swap_chain_free(it.value.swap_chain);
+		}
 	}
 
-	screen_swap_chains.clear();
+	screen_outputs.clear();
 
 	// Delete the command queues.
 	if (present_queue) {
@@ -9044,8 +9292,10 @@ void RenderingDevice::finalize() {
 }
 
 void RenderingDevice::_set_max_fps(int p_max_fps) {
-	for (const KeyValue<DisplayServerEnums::WindowID, RDD::SwapChainID> &it : screen_swap_chains) {
-		driver->swap_chain_set_max_fps(it.value, p_max_fps);
+	for (const KeyValue<DisplayServerEnums::WindowID, ScreenOutput> &it : screen_outputs) {
+		if (it.value.type == ScreenOutput::Type::NATIVE_PRESENT) {
+			driver->swap_chain_set_max_fps(it.value.swap_chain, p_max_fps);
+		}
 	}
 }
 
