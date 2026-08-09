@@ -4077,21 +4077,12 @@ void Main::setup_boot_logo() {
 		}
 
 		Color boot_bg_color = GLOBAL_GET("application/boot_splash/bg_color");
-		bool draw_boot_logo_to_screen = true;
-#ifdef MACOS_ENABLED
-		// The early macOS GPU-offscreen slice has no screen output yet. Keep
-		// loading and registering splash settings, but do not enter the screen
-		// framebuffer path.
-		draw_boot_logo_to_screen = DisplayServer::get_singleton()->get_name() != MACOS_GPU_OFFSCREEN_DISPLAY_DRIVER;
-#endif
 
 #if defined(TOOLS_ENABLED) && !defined(NO_EDITOR_SPLASH)
 		boot_bg_color = GLOBAL_DEF_BASIC("application/boot_splash/bg_color", (editor || project_manager) ? boot_splash_editor_bg_color : boot_splash_bg_color);
 #endif
 		if (boot_logo.is_valid()) {
-			if (draw_boot_logo_to_screen) {
-				RenderingServer::get_singleton()->set_boot_image_with_stretch(boot_logo, boot_bg_color, boot_stretch_mode, boot_logo_filter);
-			}
+			RenderingServer::get_singleton()->set_boot_image_with_stretch(boot_logo, boot_bg_color, boot_stretch_mode, boot_logo_filter);
 
 		} else {
 #ifndef NO_DEFAULT_BOOT_LOGO
@@ -4105,9 +4096,7 @@ void Main::setup_boot_logo() {
 			MAIN_PRINT("Main: ClearColor");
 			RenderingServer::get_singleton()->set_default_clear_color(boot_bg_color);
 			MAIN_PRINT("Main: Image");
-			if (draw_boot_logo_to_screen) {
-				RenderingServer::get_singleton()->set_boot_image_with_stretch(splash, boot_bg_color, RSE::SPLASH_STRETCH_MODE_DISABLED);
-			}
+			RenderingServer::get_singleton()->set_boot_image_with_stretch(splash, boot_bg_color, RSE::SPLASH_STRETCH_MODE_DISABLED);
 #endif
 		}
 
@@ -5203,18 +5192,9 @@ bool Main::iteration() {
 	bool wants_present = (DisplayServer::get_singleton()->can_any_window_draw() ||
 								 DisplayServer::get_singleton()->has_additional_outputs()) &&
 			RenderingServer::get_singleton()->is_render_loop_enabled();
-	const bool wants_draw = wants_present;
 
-	if (wants_draw || has_pending_resources_for_processing) {
+	if (wants_present || has_pending_resources_for_processing) {
 		wants_present |= force_redraw_requested;
-#ifdef MACOS_ENABLED
-		// Early GPU-offscreen vertical slice: render complete viewports and submit
-		// the main RD frame, but skip screen blits and native presentation. The
-		// texture-backed output stage will remove this pre-blit special case.
-		if (DisplayServer::get_singleton()->get_name() == MACOS_GPU_OFFSCREEN_DISPLAY_DRIVER) {
-			wants_present = false;
-		}
-#endif
 		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
 			if (RenderingServer::get_singleton()->has_changed()) {
 				RenderingServer::get_singleton()->draw(wants_present, scaled_step); // flush visual commands

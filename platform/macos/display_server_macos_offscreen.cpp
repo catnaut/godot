@@ -33,6 +33,7 @@
 #if defined(RD_ENABLED)
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server.h"
 #if defined(METAL_ENABLED)
 #include "drivers/metal/rendering_context_driver_metal.h"
 #endif
@@ -69,10 +70,17 @@ Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &p_renderi
 		return err;
 	}
 
+	err = rendering_device->screen_create_offscreen(DisplayServerEnums::MAIN_WINDOW_ID, logical_size);
+	if (err != OK) {
+		ERR_PRINT("Could not create the texture-backed logical screen for macOS GPU offscreen mode.");
+		_finalize_rendering();
+		return err;
+	}
+
 	// RenderingServerDefault constructs and initializes the compositor after the
 	// DisplayServer factory returns, exactly as in normal Metal mode.
 	RendererCompositorRD::make_current();
-	print_verbose(vformat("macOS GPU offscreen early renderer: %s device '%s', %d queued frames, no native surface.", rendering_device->get_device_api_name(), rendering_device->get_device_name(), rendering_device->get_frame_delay()));
+	print_verbose(vformat("macOS GPU offscreen renderer: %s device '%s', %d queued frames, %dx%d texture-backed output, no native surface.", rendering_device->get_device_api_name(), rendering_device->get_device_name(), rendering_device->get_frame_delay(), logical_size.x, logical_size.y));
 	return OK;
 #endif
 }
@@ -166,6 +174,18 @@ int DisplayServerMacOSOffscreen::screen_get_dpi(int p_screen) const {
 	return LOGICAL_DPI;
 }
 
+Ref<Image> DisplayServerMacOSOffscreen::screen_get_image(int p_screen) const {
+	if (p_screen != DisplayServerEnums::SCREEN_OF_MAIN_WINDOW && p_screen != DisplayServerEnums::SCREEN_PRIMARY && p_screen != 0) {
+		return Ref<Image>();
+	}
+
+	RenderingServer *rendering_server = RenderingServer::get_singleton();
+	if (rendering_server == nullptr) {
+		return Ref<Image>();
+	}
+	return rendering_server->screen_get_output_image(DisplayServerEnums::MAIN_WINDOW_ID);
+}
+
 Vector<DisplayServerEnums::WindowID> DisplayServerMacOSOffscreen::get_window_list() const {
 	Vector<DisplayServerEnums::WindowID> windows;
 	windows.push_back(DisplayServerEnums::MAIN_WINDOW_ID);
@@ -205,6 +225,22 @@ void DisplayServerMacOSOffscreen::window_set_size(const Size2i p_size, DisplaySe
 	if (logical_size == new_size) {
 		return;
 	}
+
+#if defined(RD_ENABLED)
+	Error err = ERR_UNAVAILABLE;
+	RenderingServer *rendering_server = RenderingServer::get_singleton();
+	if (rendering_server != nullptr) {
+		err = rendering_server->screen_resize(DisplayServerEnums::MAIN_WINDOW_ID, new_size);
+	} else if (rendering_device != nullptr) {
+		// During early startup the RenderingDevice and caller share the render
+		// thread, before RenderingServerDefault exists to marshal the operation.
+		err = rendering_device->screen_resize(DisplayServerEnums::MAIN_WINDOW_ID, new_size);
+	}
+	if (err != OK) {
+		ERR_PRINT(vformat("Could not resize the macOS GPU offscreen output to %dx%d.", new_size.x, new_size.y));
+		return;
+	}
+#endif
 
 	logical_size = new_size;
 	if (rect_changed_callback.is_valid()) {
