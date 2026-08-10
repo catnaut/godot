@@ -5,13 +5,16 @@ troubleshooting, start with the implemented-mode
 [user guide](../../platform/macos/GPU_OFFSCREEN_MODE.md). This directory
 contains the deeper validation and historical evidence used by that guide.
 
-The offscreen-only worker-pool default and its explicit project override can
-be checked against a built binary with:
+The offscreen-only worker-pool and frame-pacing defaults, including project and
+command-line overrides, can be checked against a built binary with:
 
 ```sh
 python3 misc/macos_gpu_offscreen/test_runtime_defaults.py \
   --godot /path/to/godot.macos.editor.dev.arm64
 ```
+
+Add `--include-window-control` to create a short-lived ordinary macOS window
+and confirm that normal mode retains its unlimited frame-rate default.
 
 The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
 pre-final root-viewport diagnostic, offscreen logical-screen final-output

@@ -302,6 +302,7 @@ static const String EMBEDDED_DISPLAY_DRIVER("embedded");
 #ifdef MACOS_ENABLED
 static const String MACOS_GPU_OFFSCREEN_DISPLAY_DRIVER("macos-offscreen");
 static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_WORKER_THREADS = 2;
+static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_MAX_FPS = 240;
 #endif
 static const String NULL_AUDIO_DRIVER("Dummy");
 
@@ -629,7 +630,8 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--tablet-driver <driver>", "Pen tablet input driver.\n");
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
 #ifdef MACOS_ENABLED
-	print_help_option("--gpu-offscreen", "Enable strict macOS GPU offscreen mode (--display-driver macos-offscreen, Metal, Forward+; no native window or presentation).\n");
+	print_help_option("--gpu-offscreen", "Enable strict macOS GPU offscreen mode (--display-driver macos-offscreen, Metal, Forward+; no native window or presentation; default 240 FPS cap).\n");
+	print_help_option("", "Use --max-fps 0 to request unlimited offscreen frame throughput.\n");
 #endif
 	print_help_option("--log-file <file>", "Write output/error log to the specified path instead of the default location defined by the project.\n");
 	print_help_option("", "<file> path should be absolute or relative to the project directory.\n");
@@ -2319,9 +2321,18 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Engine::get_singleton()->set_physics_ticks_per_second(GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "physics/common/physics_ticks_per_second", PROPERTY_HINT_RANGE, "1,1000,1"), 60));
 	Engine::get_singleton()->set_max_physics_steps_per_frame(GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "physics/common/max_physics_steps_per_frame", PROPERTY_HINT_RANGE, "1,100,1"), 8));
 	Engine::get_singleton()->set_physics_jitter_fix(GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "physics/common/physics_jitter_fix", PROPERTY_HINT_RANGE, "0,2,0.001,or_greater"), 0.5));
-	Engine::get_singleton()->set_max_fps(GLOBAL_DEF(PropertyInfo(Variant::INT, "application/run/max_fps", PROPERTY_HINT_RANGE, "0,1000,1"), 0));
-	if (max_fps >= 0) {
-		Engine::get_singleton()->set_max_fps(max_fps);
+	{
+		int effective_max_fps = GLOBAL_DEF(PropertyInfo(Variant::INT, "application/run/max_fps", PROPERTY_HINT_RANGE, "0,1000,1"), 0);
+#ifdef MACOS_ENABLED
+		if (gpu_offscreen_requested && effective_max_fps == 0 && max_fps < 0) {
+			effective_max_fps = MACOS_GPU_OFFSCREEN_DEFAULT_MAX_FPS;
+			print_verbose(vformat("macOS GPU offscreen mode: using a %d FPS cap because application/run/max_fps is unlimited and --max-fps was not specified.", effective_max_fps));
+		}
+#endif
+		if (max_fps >= 0) {
+			effective_max_fps = max_fps;
+		}
+		Engine::get_singleton()->set_max_fps(effective_max_fps);
 	}
 
 	// Initialize user data dir.

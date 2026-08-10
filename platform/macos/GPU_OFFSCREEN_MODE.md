@@ -109,6 +109,14 @@ queue or main `RenderingDevice`. A positive project value remains authoritative,
 and ordinary macOS runs keep the platform-wide automatic thread selection.
 Run with `--verbose` to see the effective `WorkerThreadPool` size.
 
+When `application/run/max_fps` is `0` and the command line does not contain
+`--max-fps`, GPU Offscreen Mode applies a 240 FPS fallback. This prevents an
+unpresented project from spinning at thousands of frames per second by default.
+A positive project value remains authoritative, and an explicit CLI value
+overrides it. In particular, pass `--max-fps 0` to request unlimited throughput
+for a batch renderer or a workload that dispatches compute work once per frame.
+Ordinary macOS runs retain the existing unlimited default.
+
 Without either offscreen spelling, Godot continues to use the regular `macos`
 DisplayServer, creates its normal native window and Metal Surface, and presents
 as before.
