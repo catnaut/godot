@@ -102,6 +102,13 @@ projects configured as dedicated-server headless builds are rejected. Audio
 is not disabled by GPU Offscreen Mode; add `--audio-driver Dummy` separately
 when a worker does not need audio.
 
+When `threading/worker_pool/max_threads` is left at its automatic value, GPU
+Offscreen Mode uses two worker-pool threads per process. This bounds the fixed
+thread and stack cost of concurrent workers without changing the Metal render
+queue or main `RenderingDevice`. A positive project value remains authoritative,
+and ordinary macOS runs keep the platform-wide automatic thread selection.
+Run with `--verbose` to see the effective `WorkerThreadPool` size.
+
 Without either offscreen spelling, Godot continues to use the regular `macos`
 DisplayServer, creates its normal native window and Metal Surface, and presents
 as before.

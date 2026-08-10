@@ -301,6 +301,7 @@ static const String NULL_DISPLAY_DRIVER("headless");
 static const String EMBEDDED_DISPLAY_DRIVER("embedded");
 #ifdef MACOS_ENABLED
 static const String MACOS_GPU_OFFSCREEN_DISPLAY_DRIVER("macos-offscreen");
+static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_WORKER_THREADS = 2;
 #endif
 static const String NULL_AUDIO_DRIVER("Dummy");
 
@@ -2195,6 +2196,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			WorkerThreadPool::get_singleton()->init(-1, 0.75);
 		} else {
 			int worker_threads = GLOBAL_GET("threading/worker_pool/max_threads");
+#ifdef MACOS_ENABLED
+			if (gpu_offscreen_requested && worker_threads < 0) {
+				worker_threads = MACOS_GPU_OFFSCREEN_DEFAULT_WORKER_THREADS;
+				print_verbose(vformat("macOS GPU offscreen mode: using %d WorkerThreadPool threads because threading/worker_pool/max_threads is automatic.", worker_threads));
+			}
+#endif
 			float low_priority_ratio = GLOBAL_GET("threading/worker_pool/low_priority_thread_ratio");
 			WorkerThreadPool::get_singleton()->init(worker_threads, low_priority_ratio);
 		}
