@@ -21,10 +21,49 @@ per-case limit with `--timeout SECONDS`.
 Add `--include-window-control` to create a short-lived ordinary macOS window
 and confirm that normal mode retains its unlimited frame-rate default.
 
-The public guide also documents the explicit
-`--gpu-offscreen-startup-gate <absolute-path>` admission option for cooperating
-worker batches. It is disabled by default and uses a bounded, crash-safe POSIX
-lock only around the pre-first-frame Metal source-library compilation wave.
+## Current runtime policy
+
+The integration defaults are deliberately narrow:
+
+- GPU offscreen uses two worker-pool threads only when
+  `threading/worker_pool/max_threads < 0` (the automatic default). Any
+  nonnegative project value and every ordinary macOS run are unchanged.
+- With no CLI override, a positive `application/run/max_fps` is retained. If
+  that project setting is `0`, GPU offscreen falls back to 240 FPS. An explicit
+  positive `--max-fps` overrides the project, while explicit `--max-fps 0`
+  opts out and restores unlimited throughput. Ordinary window mode is
+  unchanged.
+- The startup gate is disabled unless both an offscreen entry point and
+  `--gpu-offscreen-startup-gate <absolute-path>` are supplied. Optional
+  `--gpu-offscreen-startup-gate-timeout <seconds>` accepts 1 through 3600 and
+  defaults to 60 seconds.
+
+The gate accepts either `--gpu-offscreen` or
+`--display-driver macos-offscreen`. It fails closed if it cannot validate or
+acquire the private POSIX lock or start its watchdog. The timeout bounds both
+acquisition and the holder lease; lease expiry releases the lock without
+terminating the holder. The lock is normally released after the first real
+post-draw boundary and completion of every Metal source-library compile
+submitted in that wave. Use a current-user `0700` directory and one shared
+absolute path, for example:
+
+```sh
+install -d -m 700 /private/tmp/godot-offscreen-gate-$UID
+/path/to/godot --gpu-offscreen \
+  --gpu-offscreen-startup-gate \
+    /private/tmp/godot-offscreen-gate-$UID/startup.lock \
+  --gpu-offscreen-startup-gate-timeout 60 \
+  --path /absolute/path/to/project
+```
+
+On the audited Apple M5 host, schedule at most **8 simultaneous full-speed
+workers** by default. A historical scheduler-side first-frame admission run
+(broader than the current engine POSIX source-wave gate) reached correct N=12
+steady state with 12/12 passes, 8.596-second batch wall, 5.793-second maximum
+first frame, and a remaining single-PID compiler tail. N=16 was not stable in
+the no-gate campaign, and N=16/N=24 were not run with admission. These results
+support bounded, monitored N=12 deployment experiments, not a higher default
+or an N=16/N=24 claim.
 
 The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
 pre-final root-viewport diagnostic, offscreen logical-screen final-output
@@ -52,15 +91,15 @@ N=12/N=16 tail decision, and the final strict four-process gate, is in
 baseline files remain unchanged.
 
 The follow-up launch-admission experiment, its active-load guard stop, the
-negative 100 ms fixed-stagger result, and the designed-but-not-run fail-closed
-first-frame gate are documented in
+negative 100 ms fixed-stagger result, and the first-frame gate that was only
+designed (not run) during that campaign are documented in
 [LAUNCH_STAGGER_EXPERIMENT_2402F00.md](LAUNCH_STAGGER_EXPERIMENT_2402F00.md)
 with its
 [machine-readable companion](LAUNCH_STAGGER_EXPERIMENT_2402F00.json).
 
-The single authorized N=12 execution of that first-frame gate, including every
-launch dependency, per-process timing/resource result, the localized compiler
-tail, and its throughput/scope boundary, is in
+The later, single authorized N=12 execution of that scheduler-side first-frame
+gate, including every launch dependency, per-process timing/resource result,
+the localized compiler tail, and its throughput/scope boundary, is in
 [ADMISSION_GATE_EXPERIMENT_2402F00.md](ADMISSION_GATE_EXPERIMENT_2402F00.md)
 with its
 [machine-readable companion](ADMISSION_GATE_EXPERIMENT_2402F00.json).
@@ -98,6 +137,23 @@ The warm-cache Metal shader startup path, its exact 311 source-library request
 accounting, immediate-versus-lazy N=1/N=4 results, and safer optimization
 candidates are documented in
 [METAL_SHADER_STARTUP_AUDIT.md](METAL_SHADER_STARTUP_AUDIT.md).
+
+No experimental shader-startup shortcut is enabled by default. Whole-driver
+lazy loading reduced source calls to 179 but regressed cold startup and produced
+one incomplete first settled N=4 frame. `MTLBinaryArchive` cannot by itself
+remove the preceding `newLibrary(source)` work. A per-process compile limiter
+has only inconclusive N=1 evidence (cap 1 was much slower; cap 2/3 never
+waited). Fixed 100 ms staggering crossed the load guard, and larger stagger or
+N=16/N=24 cases were not run. The maintained opt-in mechanism is the startup
+gate above.
+
+Export shader baking (`shader_baker/enabled=true` in the macOS export preset)
+remains a candidate, not a deployment default. A binary container requires
+full Xcode tools (`xcrun -sdk macosx metal` and `metal-dsymutil`). This host had
+Command Line Tools only; its bounded negative control reached 14% of 339 bake
+steps, crossed the load guard, reported SPIR-V-only fallback, and produced no
+final PCK. It therefore supplied no `library_size > 0`, runtime binary-load,
+or parity evidence.
 
 ## Native-window probes
 
@@ -243,6 +299,32 @@ paths, actual drawable-presented callbacks, total command-queue submissions,
 and swapchain-bearing execute-and-present calls. The counter names describe API
 events rather than inferring whether a process is in GPU offscreen mode.
 Multiple logical windows accumulate in the same report.
+
+For an actual offscreen project, use:
+
+```sh
+GODOT_MTL_DIAGNOSTICS=1 \
+  /path/to/godot --gpu-offscreen --path /absolute/path/to/project
+```
+
+The additive resource and shader fields include current/peak Metal allocation,
+command buffers in flight, logical screen bytes, process RSS/physical
+footprint/virtual bytes/threads/file descriptors/CPU time, source compile and
+binary load counts and timings, in-memory library hits/misses, unique/reused
+source hashes and their 64-bit fingerprint, and render/compute pipeline counts
+and timings. Use the exact `*_peak` fields for sizing; teardown can make a
+`current` field zero.
+
+The capacity runner can attach the same exit record to each case without
+enabling any per-event log stream:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_performance_baseline.py \
+  --godot /path/to/godot \
+  --output-dir /new/diagnostic/directory \
+  --levels 1,4 --rounds 2 --cache-modes shared \
+  --max-processes 4 --metal-diagnostics
+```
 
 Diagnostics are disabled unless `GODOT_MTL_DIAGNOSTICS` is exactly `1`; the
 default path emits nothing and does not attach drawable callbacks. The report

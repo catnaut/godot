@@ -5,6 +5,15 @@ issues 311 Metal source-library requests at startup, records an immediate versus
 lazy-library experiment, and defines the safe boundary for follow-up work. It is
 an audit, not a change to the renderer's default behavior.
 
+Later integration status (`0361525`): eager `IMMEDIATE` loading remains the
+default. The engine now has an explicitly requested, macOS-GPU-offscreen-only
+POSIX startup gate that holds through the first real frame's source-library
+submission wave and releases after its outstanding callbacks drain. It is
+disabled by default and is narrower than the historical scheduler-side
+first-frame admission experiment. Lazy loading, `MTLBinaryArchive`, the
+per-process compile limiter, export baking, and fixed launch staggering remain
+disabled or external experiments; none is implied by this report.
+
 ## Decision
 
 Keep the macOS Metal `IMMEDIATE` shader-library strategy as the default in both
@@ -19,9 +28,12 @@ first settled Forward+ frame in a controlled four-process run. The next frame
 was correct, which makes the strategy especially unsafe for one-shot offscreen
 capture jobs.
 
-The preferred next experiment is export-time Metal shader baking. A bounded,
-deployment-level process-start stagger is also worth measuring for multi-process
-farms. Neither should change ordinary window behavior by default.
+This audit initially selected export-time Metal shader baking and bounded
+process-start staggering as follow-ups. The later local bake probe could not
+produce a binary PCK without the complete Xcode Metal toolchain, and the fixed
+100 ms N=12 stagger crossed its load guard. Those bounded results do not reject
+baking on a properly provisioned export host, but neither mechanism is enabled
+by this integration or should change ordinary window behavior by default.
 
 ## Scope and evidence
 
@@ -351,11 +363,12 @@ An orchestrator can optionally stagger process starts or gate only the startup
 phase with a small host-local token count. This preserves Godot's renderer and
 does not introduce a window, Surface, or Present path.
 
-This belongs in the workload scheduler, not as a Godot default: it increases
-the time at which the last job starts, cannot reduce total compile work, and a
-cross-process engine lock would violate independent-process expectations. Test
-fixed 100/250/500 ms offsets and one/two startup tokens against simultaneous
-launch, with a hard upper bound and no retries.
+This does not belong in Godot's default path: it increases the time at which
+the last job starts and cannot reduce total compile work. The later integration
+therefore keeps independent startup as the default and exposes only an
+explicit, path-scoped POSIX gate around the narrower first-frame source-compile
+wave. Fixed-delay or scheduler-side whole-process policies remain deployment
+choices and require a hard upper bound with no retries.
 
 ### 3. Feature-family staging, only with an explicit readiness contract
 

@@ -1,7 +1,8 @@
 # macOS GPU Offscreen Mode
 
-Status: implemented and validated at revision
-`df1e533724e6d31516e78c87c7f40a0af17b9cfc`.
+Status: implemented in integration revision
+`0361525b1086b0b435000cdf02cdac2e4fca3778`. The validation records linked
+below identify the exact binary and revision used by each campaign.
 
 GPU Offscreen Mode runs an ordinary Godot project with the real Metal device,
 the main `RenderingDevice`, and the Forward+ renderer, but without creating an
@@ -102,22 +103,31 @@ install -d -m 700 /private/tmp/godot-offscreen-gate-$UID
   --path /absolute/path/to/project
 ```
 
-This admission gate is opt-in and macOS GPU-offscreen-only. Its immediate
+The exact options are
+`--gpu-offscreen-startup-gate <absolute-path>` and
+`--gpu-offscreen-startup-gate-timeout <seconds>`. The timeout must be an
+integer from 1 through 3600; it defaults to 60. The gate can be combined with
+either `--gpu-offscreen` or `--display-driver macos-offscreen`, but the timeout
+option is invalid without a gate path. The gate is disabled by default.
+
+This admission gate is macOS GPU-offscreen-only. The lock's immediate
 directory must be owned by the current user with mode `0700`; an existing lock
 file must be a single-link regular file owned by that user with mode `0600`.
-Godot opens it without following symlinks and fails closed if acquisition,
-validation, or the bounded lease watchdog cannot be established. A crash or
-normal cleanup closes the descriptor and releases the kernel lock; the stable
-lock file itself is intentionally not unlinked.
+Godot opens it without following symlinks. Path validation, lock acquisition,
+and watchdog creation fail closed before project execution continues. A crash
+or normal cleanup closes the descriptor and releases the kernel lock; the
+stable lock file itself is intentionally not unlinked.
 
 The first real `frame_post_draw` closes the startup submission wave. Godot
 keeps the lock until all asynchronous Metal source-library compilations
 submitted before that boundary complete, then releases it once. The timeout is
-both the maximum acquisition wait and the maximum holder lease (60 seconds by
-default). Shaders compiled dynamically after the first completed frame are
-outside this startup-only coordination window. Runs which omit the option do
-not execute the gate path, and processes using different paths do not
-coordinate.
+both the maximum acquisition wait and the maximum holder lease. If the holder
+does not drain the wave before its lease expires, the watchdog releases the
+lock so other workers cannot be blocked indefinitely; it does not terminate
+the holder, and its late completion callbacks remain safe. Shaders compiled
+dynamically after the first completed frame are outside this startup-only
+coordination window. Runs which omit the option do not execute the gate path,
+and processes using different paths do not coordinate.
 
 Do not combine either spelling with `--headless`, `--embedded`, another
 `--display-driver`, `--wid`, a non-Metal rendering driver, or a rendering
@@ -131,20 +141,28 @@ projects configured as dedicated-server headless builds are rejected. Audio
 is not disabled by GPU Offscreen Mode; add `--audio-driver Dummy` separately
 when a worker does not need audio.
 
-When `threading/worker_pool/max_threads` is left at its automatic value, GPU
-Offscreen Mode uses two worker-pool threads per process. This bounds the fixed
-thread and stack cost of concurrent workers without changing the Metal render
-queue or main `RenderingDevice`. A positive project value remains authoritative,
-and ordinary macOS runs keep the platform-wide automatic thread selection.
-Run with `--verbose` to see the effective `WorkerThreadPool` size.
+When `threading/worker_pool/max_threads` is negative (the automatic project
+default), GPU Offscreen Mode uses two worker-pool threads per process. This
+bounds the fixed thread and stack cost of concurrent workers without changing
+the Metal render queue or main `RenderingDevice`. A project-configured
+nonnegative value is passed through unchanged, and ordinary macOS runs keep
+the platform-wide automatic thread selection. Run with `--verbose` to see the
+effective `WorkerThreadPool` size.
 
 When `application/run/max_fps` is `0` and the command line does not contain
 `--max-fps`, GPU Offscreen Mode applies a 240 FPS fallback. This prevents an
-unpresented project from spinning at thousands of frames per second by default.
-A positive project value remains authoritative, and an explicit CLI value
-overrides it. In particular, pass `--max-fps 0` to request unlimited throughput
-for a batch renderer or a workload that dispatches compute work once per frame.
-Ordinary macOS runs retain the existing unlimited default.
+unpresented project from spinning at thousands of frames per second by
+default. The precedence is:
+
+| Project setting | Command line | Effective offscreen limit |
+| --- | --- | ---: |
+| `0` | omitted | 240 FPS fallback |
+| positive | omitted | project value |
+| any | `--max-fps N`, where `N > 0` | CLI value |
+| any | `--max-fps 0` | unlimited (explicit opt-out) |
+
+Ordinary macOS runs do not receive the offscreen fallback and retain their
+existing project/CLI behavior.
 
 Without either offscreen spelling, Godot continues to use the regular `macos`
 DisplayServer, creates its normal native window and Metal Surface, and presents
@@ -276,6 +294,25 @@ for comparing agent workloads are:
 - `process_activation_policy`, the sampling thread's QoS class, and process
   nice value.
 
+The exact shader-startup fields include
+`metal_shader_library_memory_cache_hits_total`,
+`metal_shader_library_memory_cache_misses_total`,
+`metal_shader_library_source_compiles_total`,
+`metal_shader_library_binary_loads_total`,
+`metal_shader_library_source_hashes_unique_total`,
+`metal_shader_library_source_hash_reuses_total`,
+`metal_shader_library_source_hash_fingerprint_64`,
+`metal_shader_library_source_compile_nanoseconds_total`,
+`metal_shader_library_source_compile_nanoseconds_max`,
+`metal_shader_library_binary_load_nanoseconds_total`, and
+`metal_shader_library_binary_load_nanoseconds_max`. Render and compute
+pipeline creation have separate `metal_render_pipeline_*` and
+`metal_compute_pipeline_*` count/timing fields. Resource fields use the
+explicit `process_*`, `metal_device_*`,
+`metal_command_buffers_in_flight*`, and
+`offscreen_screen_texture_logical_bytes*` prefixes; use peak fields for
+capacity decisions.
+
 Short runs are sampled after command-buffer submissions 1, 2, 4, 8, 16, 32,
 and 64. Longer runs are then sampled every 256 submissions. There is still
 only one JSON write at normal process exit. Peaks for RSS and physical
@@ -309,6 +346,13 @@ python3 misc/macos_gpu_offscreen/run_gpu_fixture.py \
 # Positive/negative Metal diagnostics controls.
 python3 misc/macos_gpu_offscreen/run_metal_diagnostics.py \
   --godot /path/to/godot.macos.editor.dev.arm64
+
+# Focused capacity run with one exit-time diagnostic record per case.
+python3 misc/macos_gpu_offscreen/run_performance_baseline.py \
+  --godot /path/to/godot.macos.editor.dev.arm64 \
+  --output-dir /new/diagnostic/directory \
+  --levels 1,4 --rounds 2 --cache-modes shared \
+  --max-processes 4 --metal-diagnostics
 
 # Pure parity/manifest unit tests.
 python3 misc/macos_gpu_offscreen/test_final_output_parity.py
@@ -352,6 +396,66 @@ python3 misc/macos_gpu_offscreen/run_concurrency_stress.py \
 
 The runner treats any native window, activation/focus change, presentation,
 output divergence, cache damage, timeout, or residual process as a failure.
+
+On the audited 10-logical-CPU, 24-GiB Apple M5 host, the operational default is
+at most **8 simultaneous full-speed workers**. Larger batches require explicit
+admission and live load/memory guards. A historical scheduler-side
+first-frame admission experiment at revision `2402f00` serialized whole
+process startup and demonstrated that N=12 could reach a correct steady state:
+12/12 processes passed, batch wall time was 8.596 seconds, and the maximum
+first-frame time was 5.793 seconds. One PID still carried the compiler tail.
+This experiment was broader than the engine's newer POSIX gate, which only
+holds through the first real frame's Metal source-library submission wave; do
+not treat the historical timing as a benchmark for the engine gate.
+
+N=16 showed an unstable no-gate startup tail in the performance campaign, and
+neither N=16 nor N=24 was run with the admission gate. No N=16/N=24 capacity
+claim is made. See the
+[performance A/B](../../misc/macos_gpu_offscreen/PERFORMANCE_AB_2402F00.md)
+and [admission experiment](../../misc/macos_gpu_offscreen/ADMISSION_GATE_EXPERIMENT_2402F00.md)
+for the exact scope and artifacts.
+
+## Experimental startup mitigations not enabled by default
+
+The default renderer remains eager Metal library creation with no binary
+archive, compile limiter, export-bake requirement, or launch delay. The
+following investigations did not meet the correctness and capacity bar for a
+default change:
+
+- Whole-driver lazy loading (`GODOT_MTL_SHADER_LOAD_STRATEGY=lazy`) reduced
+  executed source compiles from 311 to 179, but a fresh N=1 first frame grew
+  from 1.492 to 10.492 seconds. Under N=4 contention, one first settled frame
+  omitted a Forward+ object and only the next capture recovered, so lazy
+  loading is not enabled or recommended for deterministic capture.
+- `MTLBinaryArchive` is not the primary answer to the measured startup cost.
+  The driver pipeline-cache path is currently disabled, and an archive can
+  accelerate pipeline-state creation only after an `MTLFunction` has been
+  obtained; by itself it does not remove the preceding
+  `MTLDevice::newLibrary(source)` calls. Compatibility keys, atomic
+  multi-process publication, and miss fallback also require separate work.
+- A per-process source-compile in-flight limiter was prototyped but not
+  integrated. Its only preserved A/B was N=1: cap 1 stretched first frame to
+  32.726 seconds versus 7.616 seconds unlimited, while the cap 2/3 samples did
+  not enter the wait path. That does not establish a host-wide concurrency
+  benefit or a safe default.
+- Export-time Metal shader baking (`shader_baker/enabled=true` in the macOS
+  export preset) remains the most direct candidate because a container with
+  `library_size > 0` uses `newLibrary(data)`. It requires the complete Xcode
+  Metal toolchain (`xcrun -sdk macosx metal` and
+  `metal-dsymutil`), not Command Line Tools alone. This host had only
+  `/Library/Developer/CommandLineTools`; its bounded negative control reached
+  14% of 339 bake steps, crossed the load guard, logged SPIR-V-only fallback,
+  and published no PCK. Therefore no binary-load or parity claim was possible.
+- A fixed 100 ms N=12 launch stagger crossed the load guard and was stopped.
+  The 250 ms, N=16, and N=24 cases were not run. Fixed delays lack a readiness
+  signal; the explicit startup gate is the maintained opt-in coordination
+  mechanism instead.
+
+The detailed source-library counts, lazy correctness evidence, archive seam,
+and shader-baker negative control are in the
+[Metal shader startup audit](../../misc/macos_gpu_offscreen/METAL_SHADER_STARTUP_AUDIT.md).
+The fixed-stagger boundary is in the
+[launch-stagger report](../../misc/macos_gpu_offscreen/LAUNCH_STAGGER_EXPERIMENT_2402F00.md).
 
 ## First-version scope
 
