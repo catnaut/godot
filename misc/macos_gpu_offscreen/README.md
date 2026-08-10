@@ -15,6 +15,30 @@ The four/eight-process shared-cache, isolated-cache, WindowServer, activation,
 Metal-diagnostic, and deterministic-output stress gate is documented in
 [CONCURRENCY_STRESS.md](CONCURRENCY_STRESS.md).
 
+The low-disturbance 1/2/4/8/12/16-process capacity runner, public macOS process
+resource metrics, cache-seeding strategy, safety thresholds, audited results,
+and scheduler recommendation are documented in
+[PERFORMANCE_BASELINE.md](PERFORMANCE_BASELINE.md). Run it separately from the
+strict probes so WindowServer polling and diagnostic interposition do not
+contaminate timing:
+
+```sh
+python3 misc/macos_gpu_offscreen/run_performance_baseline.py \
+  --godot /path/to/exact/godot.arm64 \
+  --output-dir /private/tmp/godot-offscreen-perf \
+  --levels 1,2,4,8,12,16 \
+  --rounds 2 \
+  --cache-modes shared,isolated \
+  --cache-seed-strategy single_then_clone
+```
+
+The runner records an atomic checkpoint after every bounded batch. It defaults
+to one cold cache-population process and byte-for-byte clones for identical
+isolated-cache controls; full-concurrency cold compilation is an explicit
+stress option, not the default. A partial first-frame marker is retried on the
+next sample because file creation can become visible before its one-line JSON
+write completes.
+
 The final compositor output readback boundary, normal-window reference capture,
 and resize/parity validation contract are documented in
 [READBACK_PARITY_AUDIT.md](READBACK_PARITY_AUDIT.md). The runner's strict

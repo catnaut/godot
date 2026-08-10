@@ -1,0 +1,129 @@
+{
+  "schema": "godot_macos_gpu_offscreen_baseline_summary_v1",
+  "source": {
+    "revision": "b3e7880a3",
+    "version": "4.7.1.stable.custom_build.b3e7880a3",
+    "binary_sha256": "fe3a55f6a249b3f35085b82ef85e5b4a8f15a97e16a5adbde2ca26902d210564"
+  },
+  "host": {
+    "machine": "arm64",
+    "gpu": "Apple M5 (Apple9)",
+    "logical_cpu_count": 10,
+    "physical_memory_gib": 24,
+    "macos_version": "26.5.2"
+  },
+  "fixture": {
+    "width": 320,
+    "height": 240,
+    "rendering_driver": "metal",
+    "rendering_method": "forward_plus",
+    "final_rgba8_sha256": "869cd1d8f3db143e5553354b85fbd6a97ccffec67117296e28fb53c34c8d192c",
+    "compute_exact_match": true
+  },
+  "recommendation": {
+    "default_full_speed_process_cap": 8,
+    "adaptive_burst_max": 16,
+    "tested_24_processes": false,
+    "reason_24_skipped": "N=12/16 tail latency and host load already crossed the user-impact criterion"
+  },
+  "warm_ranges": [
+    {
+      "processes": 1,
+      "batch_wall_seconds": [0.435, 0.542],
+      "first_frame_median_seconds": [0.241, 0.249],
+      "process_wall_median_seconds": [0.435, 0.542],
+      "cpu_seconds_per_process": [0.00525, 0.00552],
+      "peak_rss_mib_per_process": [185.7, 186.3],
+      "lifetime_max_physical_footprint_mib_per_process": [222.2, 222.6],
+      "peak_threads_per_process": [17, 18],
+      "assessment": "stable"
+    },
+    {
+      "processes": 2,
+      "batch_wall_seconds": [0.521, 0.583],
+      "first_frame_median_seconds": [0.241, 0.258],
+      "process_wall_median_seconds": [0.520, 0.581],
+      "cpu_seconds_per_process": [0.00494, 0.00553],
+      "peak_rss_mib_per_process": [185.9, 186.5],
+      "lifetime_max_physical_footprint_mib_per_process": [222.1, 222.5],
+      "peak_threads_per_process": [17, 18],
+      "assessment": "stable"
+    },
+    {
+      "processes": 4,
+      "batch_wall_seconds": [0.605, 0.709],
+      "first_frame_median_seconds": [0.354, 0.375],
+      "process_wall_median_seconds": [0.575, 0.650],
+      "cpu_seconds_per_process": [0.00564, 0.00612],
+      "peak_rss_mib_per_process": [186.6, 186.9],
+      "lifetime_max_physical_footprint_mib_per_process": [222.7, 223.2],
+      "peak_threads_per_process": [18, 19],
+      "assessment": "stable"
+    },
+    {
+      "processes": 8,
+      "batch_wall_seconds": [0.741, 0.820],
+      "first_frame_median_seconds": [0.482, 0.501],
+      "process_wall_median_seconds": [0.708, 0.770],
+      "cpu_seconds_per_process": [0.00633, 0.00645],
+      "peak_rss_mib_per_process": [187.0, 187.2],
+      "lifetime_max_physical_footprint_mib_per_process": [223.1, 223.4],
+      "peak_threads_per_process": [18, 19],
+      "assessment": "stable_sweet_spot"
+    },
+    {
+      "processes": 12,
+      "batch_wall_seconds": [1.003, 7.972],
+      "first_frame_median_seconds": [0.672, 3.132],
+      "process_wall_median_seconds": [0.979, 4.394],
+      "cpu_seconds_per_process": [0.00682, 0.00821],
+      "peak_rss_mib_per_process": [186.4, 187.1],
+      "lifetime_max_physical_footprint_mib_per_process": [222.7, 223.3],
+      "peak_threads_per_process": [19, 28],
+      "assessment": "large_tail_variance"
+    },
+    {
+      "processes": 16,
+      "batch_wall_seconds": [1.181, 21.594],
+      "first_frame_median_seconds": [0.867, 9.563],
+      "process_wall_median_seconds": [1.122, 11.126],
+      "cpu_seconds_per_process": [0.00685, 0.00869],
+      "peak_rss_mib_per_process": [186.3, 187.0],
+      "lifetime_max_physical_footprint_mib_per_process": [222.7, 223.9],
+      "peak_threads_per_process": [18, 28],
+      "assessment": "adaptive_burst_only"
+    }
+  ],
+  "stop_event": {
+    "campaign": "cold concurrent N=12",
+    "observed_load_average_1m": 52.62,
+    "configured_load_limit": 15.0,
+    "action": "terminated campaign and verified no residual processes",
+    "resulting_default_seed_strategy": "single_then_clone"
+  },
+  "correctness_gate": {
+    "passed": true,
+    "case_count": 16,
+    "nswindow_initializer_calls": 0,
+    "cgwindow_all_and_onscreen_observations": 0,
+    "surface_swapchain_drawable_present_counters": 0,
+    "metal_submission_positive": true,
+    "shader_cache_file_count": 71,
+    "shader_cache_total_bytes": 1785192,
+    "shared_isolated_manifest_equal": true
+  },
+  "measurement": {
+    "sample_interval_ms": 50,
+    "rss_threads_fds_api": "proc_pidinfo",
+    "physical_footprint_cpu_api": "proc_pid_rusage(RUSAGE_INFO_V4)",
+    "gpu_memory_status": "unavailable_no_supported_public_per_process_metal_counter",
+    "pure_performance_has_native_window_probes": false,
+    "correctness_probes_separate": true
+  },
+  "qualification": {
+    "engine_case_failures": 0,
+    "first_frame_marker_partial_read_observed": true,
+    "first_frame_marker_partial_read_fix": "retry until valid one-line JSON instead of failing on visible empty file",
+    "first_frame_marker_fix_unit_tested": true
+  }
+}

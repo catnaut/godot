@@ -230,6 +230,15 @@ def prepare_project(
         },
     )
     project_file.write_text(text, encoding="utf-8")
+    # This fixture declares no global script classes. Seed the valid empty
+    # cache that an imported ordinary project would have so performance runs
+    # do not measure or log a synthetic missing-editor-cache error. Keeping it
+    # inside each copied project also avoids an unrelated first-writer race.
+    project_data = destination / ".godot"
+    project_data.mkdir()
+    (project_data / "global_script_class_cache.cfg").write_text(
+        "list=[]\n", encoding="utf-8"
+    )
     user_cache_path = Path.home() / "Library" / "Application Support" / cache_name
     return ProjectSpec(destination, cache_name, user_cache_path, role, slot)
 

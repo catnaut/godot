@@ -15,6 +15,7 @@ const WINDOW_CAPTURE_ARM_FILE_ENV := "GODOT_MTL_PRE_PRESENT_CAPTURE_ARM_FILE"
 const WINDOW_CAPTURE_COUNT_ENV := "GODOT_MTL_PRE_PRESENT_CAPTURE_COUNT"
 const WINDOW_CAPTURE_MAX_FRAMES := 256
 const FINAL_OUTPUT_CAPTURE_SOURCE := "logical_texture_final_blit"
+const FIRST_FRAME_MARKER_SCHEMA := "godot_gpu_fixture_first_frame_v1"
 const COMPUTE_SOURCE := """
 #version 450
 
@@ -43,6 +44,7 @@ var _requested_mode := "unspecified"
 var _validate_resize := false
 var _size_changed_count := 0
 var _particles: GPUParticles2D
+var _first_frame_marker := ""
 
 
 func _ready() -> void:
@@ -67,6 +69,10 @@ func _parse_user_arguments() -> void:
 					index += 1
 			"--fixture-validate-resize":
 				_validate_resize = true
+			"--fixture-first-frame-marker":
+				if index + 1 < arguments.size():
+					_first_frame_marker = arguments[index + 1]
+					index += 1
 		index += 1
 	if _output_dir.is_empty():
 		_output_dir = ProjectSettings.globalize_path(DEFAULT_OUTPUT_DIR)
@@ -327,8 +333,10 @@ func _run_validation() -> void:
 		failures.append("compute validation failed: %s" % compute.failure)
 
 	_emit_deterministic_particles()
-	for _frame in range(8):
+	for frame_index in range(8):
 		await RenderingServer.frame_post_draw
+		if frame_index == 0:
+			_write_first_frame_marker()
 
 	var particle_rect := _particles.capture_rect()
 	var particle_functional := particle_rect.size.x > 0.0 and particle_rect.size.y > 0.0
@@ -393,6 +401,19 @@ func _run_validation() -> void:
 	}
 	_write_result(result)
 	get_tree().quit(exit_code)
+
+
+func _write_first_frame_marker() -> void:
+	if _first_frame_marker.is_empty():
+		return
+	var marker := FileAccess.open(_first_frame_marker, FileAccess.WRITE)
+	if marker == null:
+		return
+	marker.store_line(JSON.stringify({
+		"schema": FIRST_FRAME_MARKER_SCHEMA,
+		"ticks_usec": Time.get_ticks_usec(),
+		"frame": Engine.get_process_frames(),
+	}))
 
 
 func _collect_renderer_information() -> Dictionary:
