@@ -165,6 +165,29 @@ class PerformanceBaselineTest(unittest.TestCase):
             case.observe_marker(time.monotonic())
             self.assertEqual(case.first_frame_record, expected)
 
+    def test_parse_metal_diagnostics_accepts_one_exit_report(self) -> None:
+        expected = {
+            "schema": baseline.METAL_DIAGNOSTIC_SCHEMA,
+            "metal_render_pipeline_creates_total": 12,
+        }
+        report, failures = baseline.parse_metal_diagnostics(
+            "ordinary output\n", json.dumps(expected) + "\n"
+        )
+        self.assertEqual(report, expected)
+        self.assertEqual(failures, [])
+
+    def test_parse_metal_diagnostics_rejects_missing_or_unknown_schema(self) -> None:
+        report, failures = baseline.parse_metal_diagnostics("", "")
+        self.assertIsNone(report)
+        self.assertEqual(failures, ["expected one Metal diagnostic report, found 0"])
+
+        report, failures = baseline.parse_metal_diagnostics(
+            json.dumps({"schema": "godot_metal_runtime_diagnostics_v2"}), ""
+        )
+        self.assertIsNone(report)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("unknown Metal diagnostic schema", failures[0])
+
 
 if __name__ == "__main__":
     unittest.main()

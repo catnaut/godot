@@ -30,6 +30,7 @@
 
 #include "metal_objects_shared.h"
 
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 
 #include <os/signpost.h>
@@ -44,7 +45,9 @@ NS::SharedPtr<MTL::Function> MDResourceFactory::new_func(NS::String *p_source, N
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
 	NS::Error *err = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	NS::SharedPtr<MTL::Library> mtlLib = NS::TransferPtr(device->newLibrary(p_source, options.get(), &err));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_SOURCE_COMPILE, diagnostics_start);
 	if (err) {
 		if (p_error != nullptr) {
 			*p_error = err;
@@ -224,7 +227,9 @@ NS::SharedPtr<MTL::RenderPipelineState> MDResourceFactory::new_clear_pipeline_st
 	vbDesc->setStride(vtxStride);
 
 	NS::Error *err = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	NS::SharedPtr<MTL::RenderPipelineState> state = NS::TransferPtr(device->newRenderPipelineState(plDesc.get(), &err));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_RENDER_PIPELINE_CREATE, diagnostics_start);
 	if (p_error != nullptr) {
 		*p_error = err;
 	}
@@ -260,7 +265,9 @@ fragment void fullscreenNoopFrag(float4 gl_FragCoord [[position]]) {
 
 	NS::Error *err = nullptr;
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+	uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	NS::SharedPtr<MTL::Library> mtlLib = NS::TransferPtr(device->newLibrary(NS::String::string(msl, NS::UTF8StringEncoding), options.get(), &err));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_SOURCE_COMPILE, diagnostics_start);
 	if (err && p_error != nullptr) {
 		*p_error = err;
 	}
@@ -284,7 +291,9 @@ fragment void fullscreenNoopFrag(float4 gl_FragCoord [[position]]) {
 	colorDesc->setWriteMask(MTL::ColorWriteMaskNone);
 
 	err = nullptr;
+	diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	NS::SharedPtr<MTL::RenderPipelineState> state = NS::TransferPtr(device->newRenderPipelineState(plDesc.get(), &err));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_RENDER_PIPELINE_CREATE, diagnostics_start);
 	if (p_error != nullptr && err != nullptr) {
 		*p_error = err;
 	}
@@ -723,7 +732,9 @@ void MDLazyLibrary::_load() {
 			"shader_name=%{public}s stage=%{public}s hash=%X",
 			_entry->name.get_data(), SHADER_STAGE_NAMES[_entry->stage], _entry->key.short_sha());
 	NS::Error *error = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	_library = NS::TransferPtr(_device->newLibrary(_source.get(), _options.get(), &error));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_SOURCE_COMPILE, diagnostics_start);
 	os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
 	_error = error;
 	_device = nullptr;
@@ -782,10 +793,12 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 	os_signpost_interval_begin(LOG_INTERVALS, compile_id, "shader_compile",
 			"shader_name=%{public}s stage=%{public}s hash=%X",
 			p_entry->name.get_data(), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_sha());
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 
 	// Use Metal's async compilation API with std::function callback.
-	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry](MTL::Library *library, NS::Error *error) {
+	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry, diagnostics_start](MTL::Library *library, NS::Error *error) {
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
+		MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_SOURCE_COMPILE, diagnostics_start);
 		if (library) {
 			_library = NS::RetainPtr(library);
 		}
@@ -847,7 +860,9 @@ MDBinaryLibrary::MDBinaryLibrary(ShaderCacheEntry *p_entry,
 #endif
 		) {
 	NS::Error *error = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	_library = NS::TransferPtr(p_device->newLibrary(p_data, &error));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_BINARY_LOAD, diagnostics_start);
 	if (error != nullptr) {
 		_error = error;
 		ERR_PRINT(vformat("Unable to load shader library: %s", error->localizedDescription()->utf8String()));

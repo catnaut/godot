@@ -77,7 +77,7 @@ TEST_CASE("[Metal][macOS] Runtime diagnostic JSON has stable names and values") 
 	snapshot.counters[MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_SUCCESSES] = 1;
 	snapshot.counters[MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_FAILURES] = 0;
 
-	char buffer[4096];
+	char buffer[8192];
 	const size_t length = MetalRuntimeDiagnostics::format_json(snapshot, buffer, sizeof(buffer));
 	REQUIRE(length > 0);
 	const std::string json(buffer, length);

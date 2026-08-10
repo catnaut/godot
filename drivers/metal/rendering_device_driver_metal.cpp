@@ -1135,12 +1135,14 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 
 		if (ShaderCacheEntry **p = _shader_cache.getptr(shader_data.hash); p != nullptr) {
 			if (std::shared_ptr<MDLibrary> lib = (*p)->library.lock()) {
+				MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SHADER_LIBRARY_MEMORY_CACHE_HITS_TOTAL);
 				libraries[shader.shader_stage] = lib;
 				continue;
 			}
 			// Library was released; remove stale cache entry and recreate.
 			_shader_cache.erase(shader_data.hash);
 		}
+		MetalRuntimeDiagnostics::increment(MetalRuntimeDiagnostics::METAL_SHADER_LIBRARY_MEMORY_CACHE_MISSES_TOTAL);
 
 		if (shader.code_decompressed_size > 0) {
 			decompressed_code.resize(shader.code_decompressed_size);
@@ -1168,6 +1170,11 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 #endif
 					binary);
 		} else {
+			uint64_t source_hash_64 = 0;
+			for (uint32_t hash_byte = 0; hash_byte < sizeof(source_hash_64); hash_byte++) {
+				source_hash_64 = (source_hash_64 << 8) | shader_data.hash.data[hash_byte];
+			}
+			MetalRuntimeDiagnostics::observe_shader_library_source_hash(source_hash_64);
 			options->setPreserveInvariance(shader_data.is_position_invariant);
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000 || __IPHONE_OS_VERSION_MIN_REQUIRED >= 180000 || __TV_OS_VERSION_MIN_REQUIRED >= 180000 || defined(VISIONOS_ENABLED)
 			options->setMathMode(MTL::MathModeFast);
@@ -2177,7 +2184,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 
 	NS::Error *error = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_RENDER_PIPELINE_CREATE, diagnostics_start);
 	pipeline->shader = shader;
 
 	ERR_FAIL_COND_V_MSG(error != nullptr, PipelineID(), String("error creating pipeline: ") + error->localizedDescription()->utf8String());
@@ -2259,7 +2268,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	}
 
 	NS::Error *error = nullptr;
+	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
 	NS::SharedPtr<MTL::ComputePipelineState> state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
+	MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_COMPUTE_PIPELINE_CREATE, diagnostics_start);
 	ERR_FAIL_COND_V_MSG(error != nullptr, PipelineID(), String("error creating pipeline: ") + error->localizedDescription()->utf8String());
 	ERR_FAIL_COND_V_MSG(!state, PipelineID(), "Failed to create compute pipeline state");
 

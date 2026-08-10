@@ -71,6 +71,14 @@ public:
 		PROCESS_TASK_INFO_SAMPLES_SUCCEEDED_TOTAL,
 		PROCESS_RUSAGE_SAMPLES_SUCCEEDED_TOTAL,
 		PROCESS_FD_SAMPLES_SUCCEEDED_TOTAL,
+		METAL_SHADER_LIBRARY_MEMORY_CACHE_HITS_TOTAL,
+		METAL_SHADER_LIBRARY_MEMORY_CACHE_MISSES_TOTAL,
+		METAL_SHADER_LIBRARY_SOURCE_COMPILES_TOTAL,
+		METAL_SHADER_LIBRARY_BINARY_LOADS_TOTAL,
+		METAL_SHADER_LIBRARY_SOURCE_HASHES_UNIQUE_TOTAL,
+		METAL_SHADER_LIBRARY_SOURCE_HASH_REUSES_TOTAL,
+		METAL_RENDER_PIPELINE_CREATES_TOTAL,
+		METAL_COMPUTE_PIPELINE_CREATES_TOTAL,
 		COUNTER_MAX,
 	};
 
@@ -94,7 +102,24 @@ public:
 		PROCESS_FILE_DESCRIPTORS_PEAK,
 		PROCESS_CPU_USER_NANOSECONDS,
 		PROCESS_CPU_SYSTEM_NANOSECONDS,
+		METAL_SHADER_LIBRARY_SOURCE_COMPILE_NANOSECONDS_TOTAL,
+		METAL_SHADER_LIBRARY_SOURCE_COMPILE_NANOSECONDS_MAX,
+		METAL_SHADER_LIBRARY_BINARY_LOAD_NANOSECONDS_TOTAL,
+		METAL_SHADER_LIBRARY_BINARY_LOAD_NANOSECONDS_MAX,
+		METAL_SHADER_LIBRARY_SOURCE_HASH_FINGERPRINT_64,
+		METAL_RENDER_PIPELINE_CREATE_NANOSECONDS_TOTAL,
+		METAL_RENDER_PIPELINE_CREATE_NANOSECONDS_MAX,
+		METAL_COMPUTE_PIPELINE_CREATE_NANOSECONDS_TOTAL,
+		METAL_COMPUTE_PIPELINE_CREATE_NANOSECONDS_MAX,
 		GAUGE_MAX,
+	};
+
+	enum TimedOperation : uint32_t {
+		TIMED_SHADER_LIBRARY_SOURCE_COMPILE,
+		TIMED_SHADER_LIBRARY_BINARY_LOAD,
+		TIMED_RENDER_PIPELINE_CREATE,
+		TIMED_COMPUTE_PIPELINE_CREATE,
+		TIMED_OPERATION_MAX,
 	};
 
 	struct Snapshot {
@@ -119,6 +144,15 @@ public:
 	static void sample_process_resources();
 	static void set_gpu_offscreen_mode(bool p_enabled);
 	static void set_process_activation_policy(int32_t p_policy);
+	// Returns zero while diagnostics are disabled. Passing that zero back to
+	// timed_operation_end() is a no-op, keeping the default path free of clock
+	// reads and aggregate updates.
+	static uint64_t timed_operation_begin();
+	static void timed_operation_end(TimedOperation p_operation, uint64_t p_start_nanoseconds);
+	// Tracks truncated source hashes only while diagnostics are enabled. The
+	// fingerprint is an order-independent XOR over hashes first seen by the
+	// process; the unique/reuse counters retain the unambiguous cardinalities.
+	static void observe_shader_library_source_hash(uint64_t p_hash);
 	static Snapshot snapshot();
 
 	static const char *counter_name(Counter p_counter);

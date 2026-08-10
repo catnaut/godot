@@ -2,8 +2,9 @@
 
 """Measure bounded macOS GPU-offscreen concurrency with low observer overhead.
 
-The performance campaign deliberately does not inject the native-window probe,
-poll WindowServer, or enable the Metal diagnostic stream. A separate optional
+The performance campaign deliberately does not inject the native-window probe
+or poll WindowServer. Metal's exit-only aggregate diagnostic stream remains off
+unless --metal-diagnostics is explicitly requested. A separate optional
 correctness gate invokes run_concurrency_stress.py after measurements finish.
 """
 
@@ -34,6 +35,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PROJECT = SCRIPT_DIR / "fixtures" / "gpu_validation"
 RESULT_SCHEMA = "godot_macos_gpu_offscreen_performance_v1"
 FIRST_FRAME_MARKER_SCHEMA = "godot_gpu_fixture_first_frame_v1"
+METAL_DIAGNOSTIC_SCHEMA = "godot_metal_runtime_diagnostics_v1"
 DEFAULT_LEVELS = "1,2,4,8,12,16"
 PROC_PIDLISTFDS = 1
 PROC_PIDTASKINFO = 4
@@ -342,6 +344,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-available-memory-gib", type=float, default=3.0)
     parser.add_argument("--max-batch-footprint-fraction", type=float, default=0.70)
     parser.add_argument("--max-processes", type=int, default=24)
+    parser.add_argument(
+        "--metal-diagnostics",
+        action="store_true",
+        help=(
+            "Enable one exit-only Metal aggregate JSON report per Godot process. "
+            "Disabled by default to preserve the pure performance path."
+        ),
+    )
     parser.add_argument("--run-id")
     parser.add_argument("--expected-version-fragment")
     parser.add_argument(
@@ -553,6 +563,7 @@ def start_case(
     case_dir: Path,
     case_id: str,
     extra_godot_args: list[str],
+    metal_diagnostics: bool,
 ) -> RunningCase:
     case_dir.mkdir(parents=True, exist_ok=False)
     marker_path = case_dir / "first_frame.json"
@@ -567,7 +578,10 @@ def start_case(
             "GODOT_MTL_PRE_PRESENT_CAPTURE"
         ):
             environment.pop(name, None)
-    environment.pop("GODOT_MTL_DIAGNOSTICS", None)
+    if metal_diagnostics:
+        environment["GODOT_MTL_DIAGNOSTICS"] = "1"
+    else:
+        environment.pop("GODOT_MTL_DIAGNOSTICS", None)
     environment.pop("DYLD_INSERT_LIBRARIES", None)
     stdout_path = case_dir / "godot.stdout"
     stderr_path = case_dir / "godot.stderr"
@@ -759,16 +773,45 @@ def monitor_batch(
     }
 
 
-def case_result(case: RunningCase, logical_cpu_count: int) -> dict[str, Any]:
+def parse_metal_diagnostics(
+    stdout: str, stderr: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    reports: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for stream_name, output in (("stdout", stdout), ("stderr", stderr)):
+        for line_number, line in enumerate(output.splitlines(), 1):
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and value.get("schema") == METAL_DIAGNOSTIC_SCHEMA:
+                reports.append(value)
+            elif isinstance(value, dict) and str(value.get("schema", "")).startswith(
+                "godot_metal_runtime_diagnostics"
+            ):
+                failures.append(
+                    f"unknown Metal diagnostic schema in {stream_name} line {line_number}"
+                )
+    if len(reports) != 1:
+        failures.append(f"expected one Metal diagnostic report, found {len(reports)}")
+    return (reports[-1] if reports else None), failures
+
+
+def case_result(
+    case: RunningCase, logical_cpu_count: int, expect_metal_diagnostics: bool
+) -> dict[str, Any]:
     stdout_path = case.case_dir / "godot.stdout"
     stderr_path = case.case_dir / "godot.stderr"
     stdout_bytes = stdout_path.read_bytes() if stdout_path.is_file() else b""
     stderr_bytes = stderr_path.read_bytes() if stderr_path.is_file() else b""
-    fixture, parse_failures = parse_fixture_result(
-        stdout_bytes.decode("utf-8", errors="replace"),
-        stderr_bytes.decode("utf-8", errors="replace"),
-    )
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    fixture, parse_failures = parse_fixture_result(stdout, stderr)
     failures = [*case.failures, *parse_failures]
+    diagnostics = None
+    if expect_metal_diagnostics:
+        diagnostics, diagnostic_failures = parse_metal_diagnostics(stdout, stderr)
+        failures.extend(diagnostic_failures)
     exit_code = case.process.returncode
     if exit_code != 0:
         failures.append(f"Godot exited with {exit_code}, expected 0")
@@ -923,6 +966,7 @@ def case_result(case: RunningCase, logical_cpu_count: int) -> dict[str, Any]:
         },
         "final_rgba8_sha256": final_hash,
         "first_frame_marker": case.first_frame_record,
+        "metal_diagnostics": diagnostics,
     }
 
 
@@ -1087,6 +1131,7 @@ def run_batch(
                 batch_dir / f"process_{index:02d}",
                 f"{cache_mode}_n{level:02d}_{stage}_r{round_index:02d}_p{index:02d}",
                 args.extra_godot_arg,
+                args.metal_diagnostics,
             )
             case.launch_sequence_index = index
             case.launch_gate_predecessor_case_id = (
@@ -1132,7 +1177,12 @@ def run_batch(
     for case in cases:
         case.observation_quantization_ms = args.sample_interval_ms
     case_results = [
-        case_result(case, capacity["launch"]["logical_cpu_count"]) for case in cases
+        case_result(
+            case,
+            capacity["launch"]["logical_cpu_count"],
+            args.metal_diagnostics,
+        )
+        for case in cases
     ]
     cache_after = snapshot_cache_roots(projects)
     failures = [
@@ -1796,7 +1846,7 @@ def main() -> int:
             "pure_performance_instrumentation": {
                 "nswindow_dylib_injected": False,
                 "windowserver_poller": False,
-                "metal_diagnostics": False,
+                "metal_diagnostics": args.metal_diagnostics,
                 "fixture_first_frame_marker": True,
             },
         },

@@ -35,8 +35,9 @@ The low-disturbance 1/2/4/8/12/16-process capacity runner, public macOS process
 resource metrics, cache-seeding strategy, safety thresholds, audited results,
 and scheduler recommendation are documented in
 [PERFORMANCE_BASELINE.md](PERFORMANCE_BASELINE.md). Run it separately from the
-strict probes so WindowServer polling and diagnostic interposition do not
-contaminate timing.
+strict probes so WindowServer polling does not contaminate timing. Metal
+diagnostics are also disabled by default; `--metal-diagnostics` enables only
+the exit-time aggregate report for a focused diagnostic campaign.
 
 The additive optimization A/B at revision `2402f00`, including exact warm
 N=1/4/8/12/16 results, the declared external idle-process exclusion, the
@@ -51,6 +52,9 @@ first-frame gate are documented in
 [LAUNCH_STAGGER_EXPERIMENT_2402F00.md](LAUNCH_STAGGER_EXPERIMENT_2402F00.md)
 with its
 [machine-readable companion](LAUNCH_STAGGER_EXPERIMENT_2402F00.json).
+
+The independent tail analysis and opt-in MTLLibrary/pipeline aggregate probe
+are documented in [TAIL_LATENCY_DIAGNOSTICS.md](TAIL_LATENCY_DIAGNOSTICS.md).
 
 Example capacity run:
 

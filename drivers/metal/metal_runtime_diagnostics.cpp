@@ -32,12 +32,14 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstdarg>
+#include <chrono>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 
 #if defined(MACOS_ENABLED)
 #include <libproc.h>
@@ -61,6 +63,8 @@ struct MetalRuntimeDiagnosticsState {
 	std::atomic<int32_t> process_qos_relative_priority = 0;
 	std::atomic<int32_t> process_activation_policy = -1;
 	std::atomic_bool gpu_offscreen_mode = false;
+	std::mutex source_hash_mutex;
+	std::unordered_set<uint64_t> source_hashes;
 };
 
 MetalRuntimeDiagnosticsState &get_state() {
@@ -239,6 +243,67 @@ void MetalRuntimeDiagnostics::set_process_activation_policy(int32_t p_policy) {
 	}
 }
 
+uint64_t MetalRuntimeDiagnostics::timed_operation_begin() {
+	if (!is_enabled()) {
+		return 0;
+	}
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch())
+					.count());
+}
+
+void MetalRuntimeDiagnostics::timed_operation_end(TimedOperation p_operation, uint64_t p_start_nanoseconds) {
+	if (p_start_nanoseconds == 0 || p_operation >= TIMED_OPERATION_MAX || !is_enabled()) {
+		return;
+	}
+
+	static constexpr Counter COUNTERS[TIMED_OPERATION_MAX] = {
+		METAL_SHADER_LIBRARY_SOURCE_COMPILES_TOTAL,
+		METAL_SHADER_LIBRARY_BINARY_LOADS_TOTAL,
+		METAL_RENDER_PIPELINE_CREATES_TOTAL,
+		METAL_COMPUTE_PIPELINE_CREATES_TOTAL,
+	};
+	static constexpr Gauge TOTALS[TIMED_OPERATION_MAX] = {
+		METAL_SHADER_LIBRARY_SOURCE_COMPILE_NANOSECONDS_TOTAL,
+		METAL_SHADER_LIBRARY_BINARY_LOAD_NANOSECONDS_TOTAL,
+		METAL_RENDER_PIPELINE_CREATE_NANOSECONDS_TOTAL,
+		METAL_COMPUTE_PIPELINE_CREATE_NANOSECONDS_TOTAL,
+	};
+	static constexpr Gauge MAXIMUMS[TIMED_OPERATION_MAX] = {
+		METAL_SHADER_LIBRARY_SOURCE_COMPILE_NANOSECONDS_MAX,
+		METAL_SHADER_LIBRARY_BINARY_LOAD_NANOSECONDS_MAX,
+		METAL_RENDER_PIPELINE_CREATE_NANOSECONDS_MAX,
+		METAL_COMPUTE_PIPELINE_CREATE_NANOSECONDS_MAX,
+	};
+
+	const uint64_t now_nanoseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch())
+					.count());
+	if (now_nanoseconds < p_start_nanoseconds) {
+		return;
+	}
+	const uint64_t elapsed_nanoseconds = now_nanoseconds - p_start_nanoseconds;
+	MetalRuntimeDiagnosticsState &state = get_state();
+	state.counters[COUNTERS[p_operation]].fetch_add(1, std::memory_order_relaxed);
+	state.gauges[TOTALS[p_operation]].fetch_add(elapsed_nanoseconds, std::memory_order_relaxed);
+	update_peak(state.gauges[MAXIMUMS[p_operation]], elapsed_nanoseconds);
+}
+
+void MetalRuntimeDiagnostics::observe_shader_library_source_hash(uint64_t p_hash) {
+	if (!is_enabled()) {
+		return;
+	}
+
+	MetalRuntimeDiagnosticsState &state = get_state();
+	std::lock_guard<std::mutex> lock(state.source_hash_mutex);
+	if (state.source_hashes.insert(p_hash).second) {
+		state.counters[METAL_SHADER_LIBRARY_SOURCE_HASHES_UNIQUE_TOTAL].fetch_add(1, std::memory_order_relaxed);
+		state.gauges[METAL_SHADER_LIBRARY_SOURCE_HASH_FINGERPRINT_64].fetch_xor(p_hash, std::memory_order_relaxed);
+	} else {
+		state.counters[METAL_SHADER_LIBRARY_SOURCE_HASH_REUSES_TOTAL].fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
 MetalRuntimeDiagnostics::Snapshot MetalRuntimeDiagnostics::snapshot() {
 	Snapshot result;
 	MetalRuntimeDiagnosticsState &state = get_state();
@@ -287,6 +352,14 @@ const char *MetalRuntimeDiagnostics::counter_name(Counter p_counter) {
 		"process_task_info_samples_succeeded_total",
 		"process_rusage_samples_succeeded_total",
 		"process_fd_samples_succeeded_total",
+		"metal_shader_library_memory_cache_hits_total",
+		"metal_shader_library_memory_cache_misses_total",
+		"metal_shader_library_source_compiles_total",
+		"metal_shader_library_binary_loads_total",
+		"metal_shader_library_source_hashes_unique_total",
+		"metal_shader_library_source_hash_reuses_total",
+		"metal_render_pipeline_creates_total",
+		"metal_compute_pipeline_creates_total",
 	};
 
 	if (p_counter >= COUNTER_MAX) {
@@ -316,6 +389,15 @@ const char *MetalRuntimeDiagnostics::gauge_name(Gauge p_gauge) {
 		"process_file_descriptors_peak",
 		"process_cpu_user_nanoseconds",
 		"process_cpu_system_nanoseconds",
+		"metal_shader_library_source_compile_nanoseconds_total",
+		"metal_shader_library_source_compile_nanoseconds_max",
+		"metal_shader_library_binary_load_nanoseconds_total",
+		"metal_shader_library_binary_load_nanoseconds_max",
+		"metal_shader_library_source_hash_fingerprint_64",
+		"metal_render_pipeline_create_nanoseconds_total",
+		"metal_render_pipeline_create_nanoseconds_max",
+		"metal_compute_pipeline_create_nanoseconds_total",
+		"metal_compute_pipeline_create_nanoseconds_max",
 	};
 
 	if (p_gauge >= GAUGE_MAX) {
@@ -427,7 +509,7 @@ void MetalRuntimeDiagnostics::_report_at_exit() {
 			before_report.counters[PROCESS_RESOURCE_SAMPLES_TOTAL] > 0) {
 		sample_process_resources();
 	}
-	char report[4096];
+	char report[8192];
 	const size_t length = format_json(snapshot(), report, sizeof(report));
 	if (length == 0 || length + 1 >= sizeof(report)) {
 		return;

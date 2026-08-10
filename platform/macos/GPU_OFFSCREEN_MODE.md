@@ -233,6 +233,13 @@ for comparing agent workloads are:
 - `metal_command_buffers_in_flight` and
   `metal_command_buffers_in_flight_peak`; completion is observed with a Metal
   completion handler and diagnostics never waits for it;
+- aggregate MTLLibrary and render/compute pipeline creation counts, total
+  nanoseconds, and maximum nanoseconds. Source-library compilation and cached
+  binary-library loading are reported separately, and the in-process library
+  map has separate hit/miss counters. Source paths also report distinct and
+  repeated truncated 64-bit hashes plus an order-independent fingerprint.
+  These timers wrap existing Metal calls without adding waits or per-event
+  output;
 - `offscreen_screen_texture_logical_bytes_peak`, the BGRA8 logical output
   payload (the current value is zero after normal output destruction);
 - sampled current/peak process RSS, physical footprint, virtual size, thread
