@@ -150,10 +150,10 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.processes < 4:
         parser.error("--processes must be at least 4")
-    if args.shared_rounds < 3:
-        parser.error("--shared-rounds must be at least 3")
-    if args.isolated_rounds < 1:
-        parser.error("--isolated-rounds must be at least 1")
+    if args.shared_rounds < 1:
+        parser.error("--shared-rounds must be at least 1")
+    if args.isolated_rounds < 0:
+        parser.error("--isolated-rounds cannot be negative")
     if args.eight_process_rounds < 0:
         parser.error("--eight-process-rounds cannot be negative")
     if args.eight_process_count < args.processes:
@@ -622,6 +622,11 @@ def validate_cg_probe(case: RunningCase) -> tuple[dict[str, Any] | None, list[st
         failures.append(
             "target activation policy was not consistently prohibited: "
             f"{result.get('activation_policies')}"
+        )
+    if result.get("unexpected_activation_policy_values", []):
+        failures.append(
+            "target reported undocumented activation policy values: "
+            f"{result.get('unexpected_activation_policy_values')}"
         )
     return result, failures
 

@@ -52,12 +52,23 @@ result directories. Configured user cache roots must not already exist; a
 reused explicit `--run-id` fails instead of silently turning a cold test into a
 warm one. `--processes`, `--shared-rounds`,
 `--isolated-rounds`, `--eight-process-count`, and
-`--eight-process-rounds` tune the campaign, while retaining minimums of four
-processes, three shared rounds, and one isolated round.
+`--eight-process-rounds` tune the campaign. The default release campaign keeps
+three shared rounds and one isolated round. A targeted post-optimization smoke
+gate may explicitly use one shared round, zero isolated rounds, and zero
+eight-process rounds; this reduced invocation is not a replacement for the
+default release stress gate. The minimum process count remains four.
 
 The runner copies the executable into a clean runtime directory. This prevents
 an unrelated project or PCK beside the source executable from taking precedence
 over the explicit fixture project.
+
+The activation probe reports the documented AppKit policies (`0`, `1`, and
+`2`) separately from a transient `-1` observed during early process
+registration. A run still passes only when
+the complete documented-policy set is exactly `Prohibited` (`2`); observing
+`Regular` (`0`), `Accessory` (`1`), any other undocumented value, a frontmost
+transition, or an active transition fails the gate. The result preserves the
+number of transient unavailable samples for auditability.
 
 ## Per-process assertions
 

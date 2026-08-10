@@ -196,6 +196,8 @@ int main(int argc, char **argv) {
 		bool ever_active = false;
 		bool ever_frontmost = false;
 		std::vector<int> activation_policies;
+		int transient_unavailable_activation_policy_samples = 0;
+		std::vector<int> unexpected_activation_policy_values;
 		pid_t initial_frontmost_pid = 0;
 		pid_t final_frontmost_pid = 0;
 		const char *stop_reason = "timeout";
@@ -223,7 +225,17 @@ int main(int argc, char **argv) {
 			if (target_application != nil) {
 				saw_running_application = true;
 				ever_active = ever_active || target_application.active;
-				append_unique(activation_policies, static_cast<int>(target_application.activationPolicy));
+				const int activation_policy = static_cast<int>(target_application.activationPolicy);
+				if (activation_policy >= static_cast<int>(NSApplicationActivationPolicyRegular) && activation_policy <= static_cast<int>(NSApplicationActivationPolicyProhibited)) {
+					append_unique(activation_policies, activation_policy);
+				} else if (activation_policy == -1) {
+					// A newly observed NSRunningApplication can transiently report -1.
+					// Keep that unavailable state visible, but do not confuse it with
+					// one of the three documented policies.
+					transient_unavailable_activation_policy_samples++;
+				} else {
+					append_unique(unexpected_activation_policy_values, activation_policy);
+				}
 			}
 			NSRunningApplication *frontmost_application = NSWorkspace.sharedWorkspace.frontmostApplication;
 			const pid_t frontmost_pid = frontmost_application != nil ? frontmost_application.processIdentifier : 0;
@@ -262,6 +274,7 @@ int main(int argc, char **argv) {
 		std::sort(ever_all_window_ids.begin(), ever_all_window_ids.end());
 		std::sort(ever_onscreen_window_ids.begin(), ever_onscreen_window_ids.end());
 		std::sort(activation_policies.begin(), activation_policies.end());
+		std::sort(unexpected_activation_policy_values.begin(), unexpected_activation_policy_values.end());
 		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
 		const bool matched = !query_failed && ((options.expectation == EXPECT_NONE && !saw_window) || (options.expectation == EXPECT_ANY && saw_window) || (options.expectation == EXPECT_ONSCREEN && saw_onscreen_window));
 		NSString *expectation_name = @"none";
@@ -272,7 +285,7 @@ int main(int argc, char **argv) {
 		}
 
 		NSDictionary *result = @{
-			@"schema_version" : @1,
+			@"schema_version" : @2,
 			@"tool" : @"cg_window_probe",
 			@"pid" : @(options.pid),
 			@"expectation" : expectation_name,
@@ -289,6 +302,8 @@ int main(int argc, char **argv) {
 			@"ever_active" : @(ever_active),
 			@"ever_frontmost" : @(ever_frontmost),
 			@"activation_policies" : integer_array(activation_policies),
+			@"transient_unavailable_activation_policy_samples" : @(transient_unavailable_activation_policy_samples),
+			@"unexpected_activation_policy_values" : integer_array(unexpected_activation_policy_values),
 			@"initial_frontmost_pid" : @(initial_frontmost_pid),
 			@"final_frontmost_pid" : @(final_frontmost_pid),
 		};

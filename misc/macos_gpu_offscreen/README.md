@@ -36,7 +36,16 @@ resource metrics, cache-seeding strategy, safety thresholds, audited results,
 and scheduler recommendation are documented in
 [PERFORMANCE_BASELINE.md](PERFORMANCE_BASELINE.md). Run it separately from the
 strict probes so WindowServer polling and diagnostic interposition do not
-contaminate timing:
+contaminate timing.
+
+The additive optimization A/B at revision `2402f00`, including exact warm
+N=1/4/8/12/16 results, the declared external idle-process exclusion, the
+N=12/N=16 tail decision, and the final strict four-process gate, is in
+[PERFORMANCE_AB_2402F00.md](PERFORMANCE_AB_2402F00.md) with a
+[machine-readable companion](PERFORMANCE_AB_2402F00.json). The original
+baseline files remain unchanged.
+
+Example capacity run:
 
 ```sh
 python3 misc/macos_gpu_offscreen/run_performance_baseline.py \
@@ -102,8 +111,11 @@ The CoreGraphics poller makes separate `kCGWindowListOptionAll` and
 `kCGWindowListOptionOnScreenOnly` queries. Its one-line JSON result reports
 maximum counts and every observed WindowServer window ID for the PID. It also
 samples the target's AppKit activation policy and active state plus the
-workspace's frontmost PID without mutating any of them. The strict assertion
-uses the `all` count, so hidden, minimized, and off-screen entries are failures
+workspace's frontmost PID without mutating any of them. Probe schema 2 keeps
+the early-registration unavailable value `-1` separate from the three
+documented activation policies, while preserving its sample count. The strict
+assertion uses the `all` count, so hidden, minimized, and off-screen entries are
+failures
 too. `--expect any` accepts any all-list entry, while `--expect onscreen` waits
 for an entry in the onscreen query.
 
