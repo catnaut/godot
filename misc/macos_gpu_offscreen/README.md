@@ -53,6 +53,13 @@ first-frame gate are documented in
 with its
 [machine-readable companion](LAUNCH_STAGGER_EXPERIMENT_2402F00.json).
 
+The single authorized N=12 execution of that first-frame gate, including every
+launch dependency, per-process timing/resource result, the localized compiler
+tail, and its throughput/scope boundary, is in
+[ADMISSION_GATE_EXPERIMENT_2402F00.md](ADMISSION_GATE_EXPERIMENT_2402F00.md)
+with its
+[machine-readable companion](ADMISSION_GATE_EXPERIMENT_2402F00.json).
+
 The independent tail analysis and opt-in MTLLibrary/pipeline aggregate probe
 are documented in [TAIL_LATENCY_DIAGNOSTICS.md](TAIL_LATENCY_DIAGNOSTICS.md).
 

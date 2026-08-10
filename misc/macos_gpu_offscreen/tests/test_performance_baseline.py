@@ -57,11 +57,14 @@ class PerformanceBaselineTest(unittest.TestCase):
                 "out",
                 "--timeout",
                 "10",
+                "--rounds",
+                "1",
             ],
         ):
             args = baseline.parse_args()
         self.assertEqual(args.launch_stagger_ms, 0.0)
         self.assertEqual(args.launch_gate, "none")
+        self.assertEqual(args.rounds, 1)
 
     def test_first_frame_launch_gate_is_fail_closed(self) -> None:
         running = SimpleNamespace(poll=lambda: None)

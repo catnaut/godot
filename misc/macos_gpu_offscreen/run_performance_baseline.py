@@ -375,8 +375,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--levels must contain positive integers")
     if args.level_values[-1] > args.max_processes:
         parser.error("largest --levels value exceeds --max-processes")
-    if args.rounds < 2:
-        parser.error("--rounds must be at least 2")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1")
     args.cache_mode_values = [value.strip() for value in args.cache_modes.split(",")]
     if not args.cache_mode_values or any(
         value not in ("shared", "isolated") for value in args.cache_mode_values
