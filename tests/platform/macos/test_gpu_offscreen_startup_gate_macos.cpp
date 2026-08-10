@@ -28,7 +28,6 @@
 /**************************************************************************/
 
 #include "tests/test_macros.h"
-#include "tests/test_utils.h"
 
 TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 
@@ -45,13 +44,34 @@ TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 
 namespace TestMacOSGPUOffscreenStartupGate {
 
-static String prepare_private_directory(const String &p_name) {
-	const String directory_path = TestUtils::get_temp_path(p_name);
-	DirAccess::make_dir_recursive_absolute(directory_path);
-	const CharString directory_utf8 = directory_path.utf8();
-	chmod(directory_utf8.get_data(), 0700);
-	return directory_path;
-}
+class ScopedPrivateDirectory {
+	Ref<DirAccess> directory;
+	String directory_path;
+
+public:
+	explicit ScopedPrivateDirectory(const String &p_name) {
+		Error error = OK;
+		directory = DirAccess::create_temp(p_name, false, &error);
+		if (error != OK || directory.is_null()) {
+			return;
+		}
+
+		directory_path = directory->get_current_dir();
+		const CharString directory_utf8 = directory_path.utf8();
+		if (chmod(directory_utf8.get_data(), 0700) != 0) {
+			directory_path = String();
+			directory.unref();
+		}
+	}
+
+	bool is_valid() const {
+		return !directory_path.is_empty();
+	}
+
+	String get_lock_path() const {
+		return directory_path.path_join("gate.lock");
+	}
+};
 
 static bool wait_until_gate_is_contending(const std::shared_ptr<MacOSGPUOffscreenStartupGate> &p_gate) {
 	for (int i = 0; i < 1000; i++) {
@@ -64,18 +84,29 @@ static bool wait_until_gate_is_contending(const std::shared_ptr<MacOSGPUOffscree
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate drains its source compile wave") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_wave");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_wave");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
-	REQUIRE(gate->acquire(lock_path, 0, 5000) == OK);
+	const Error acquire_error = gate->acquire(lock_path, 0, 5000);
+	REQUIRE(acquire_error == OK);
+	if (acquire_error != OK) {
+		return;
+	}
 	CHECK(gate->acquire(lock_path, 0, 5000) == ERR_ALREADY_IN_USE);
 	CHECK(gate->is_lock_held());
 	CHECK(gate->is_submission_wave_open());
 
 	std::shared_ptr<MetalShaderCompileStartupWave::Operation> operation = gate->begin_source_compile();
 	REQUIRE(operation != nullptr);
+	if (operation == nullptr) {
+		gate->force_release();
+		return;
+	}
 	CHECK(gate->get_outstanding_source_compile_count() == 1);
 
 	gate->close_submission_wave();
@@ -88,37 +119,50 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate drains its source compile w
 	CHECK(gate->get_outstanding_source_compile_count() == 0);
 	CHECK_FALSE(gate->is_lock_held());
 
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate times out and can be reacquired") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_competition");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_competition");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> first = std::make_shared<MacOSGPUOffscreenStartupGate>();
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> second = std::make_shared<MacOSGPUOffscreenStartupGate>();
-	REQUIRE(first->acquire(lock_path, 0, 5000) == OK);
+	const Error first_acquire_error = first->acquire(lock_path, 0, 5000);
+	REQUIRE(first_acquire_error == OK);
+	if (first_acquire_error != OK) {
+		return;
+	}
 	CHECK(second->acquire(lock_path, 0, 5000) == ERR_TIMEOUT);
 
 	first->force_release();
-	REQUIRE(second->acquire(lock_path, 0, 5000) == OK);
+	const Error second_acquire_error = second->acquire(lock_path, 0, 5000);
+	REQUIRE(second_acquire_error == OK);
+	if (second_acquire_error != OK) {
+		return;
+	}
 	second->close_submission_wave();
 	CHECK_FALSE(second->is_lock_held());
-
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate force release cancels a contending acquire") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_cancel_acquire");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_cancel_acquire");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> holder = std::make_shared<MacOSGPUOffscreenStartupGate>();
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> contender = std::make_shared<MacOSGPUOffscreenStartupGate>();
-	REQUIRE(holder->acquire(lock_path, 0, 5000) == OK);
+	const Error holder_acquire_error = holder->acquire(lock_path, 0, 5000);
+	REQUIRE(holder_acquire_error == OK);
+	if (holder_acquire_error != OK) {
+		return;
+	}
 	Error contender_result = OK;
 	std::thread contender_thread([&]() {
 		contender_result = contender->acquire(lock_path, 2000, 5000);
@@ -130,19 +174,23 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate force release cancels a con
 	CHECK(observed_contention);
 	CHECK(contender_result == ERR_CANT_ACQUIRE_RESOURCE);
 	holder->force_release();
-
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate rejects a replaced lock inode after flock") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_replaced_inode");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_replaced_inode");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> holder = std::make_shared<MacOSGPUOffscreenStartupGate>();
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> contender = std::make_shared<MacOSGPUOffscreenStartupGate>();
-	REQUIRE(holder->acquire(lock_path, 0, 5000) == OK);
+	const Error holder_acquire_error = holder->acquire(lock_path, 0, 5000);
+	REQUIRE(holder_acquire_error == OK);
+	if (holder_acquire_error != OK) {
+		return;
+	}
 	Error contender_result = OK;
 	std::thread contender_thread([&]() {
 		contender_result = contender->acquire(lock_path, 2000, 5000);
@@ -167,20 +215,28 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate rejects a replaced lock ino
 	CHECK(removed_original);
 	CHECK(created_replacement);
 	CHECK(contender_result == ERR_INVALID_DATA);
-
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate lease expires without invalidating source compile state") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_lease");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_lease");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
-	REQUIRE(gate->acquire(lock_path, 0, 20) == OK);
+	const Error acquire_error = gate->acquire(lock_path, 0, 20);
+	REQUIRE(acquire_error == OK);
+	if (acquire_error != OK) {
+		return;
+	}
 	std::shared_ptr<MetalShaderCompileStartupWave::Operation> operation = gate->begin_source_compile();
 	REQUIRE(operation != nullptr);
+	if (operation == nullptr) {
+		gate->force_release();
+		return;
+	}
 	OS::get_singleton()->delay_usec(100000);
 	CHECK_FALSE(gate->is_lock_held());
 	CHECK(gate->did_lease_timeout());
@@ -188,22 +244,31 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate lease expires without inval
 
 	operation->finish();
 	CHECK(gate->get_outstanding_source_compile_count() == 0);
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate survives cleanup until a late source compile completion") {
-	const String directory_path = prepare_private_directory("gpu_offscreen_startup_gate_late_completion");
-	const String lock_path = directory_path.path_join("gate.lock");
-	DirAccess::remove_absolute(lock_path);
+	ScopedPrivateDirectory directory("gpu_offscreen_startup_gate_late_completion");
+	REQUIRE(directory.is_valid());
+	if (!directory.is_valid()) {
+		return;
+	}
+	const String lock_path = directory.get_lock_path();
 
 	std::shared_ptr<MetalShaderCompileStartupWave::Operation> operation;
 	std::weak_ptr<MacOSGPUOffscreenStartupGate> weak_gate;
 	{
 		std::shared_ptr<MacOSGPUOffscreenStartupGate> gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
-		REQUIRE(gate->acquire(lock_path, 0, 5000) == OK);
+		const Error acquire_error = gate->acquire(lock_path, 0, 5000);
+		REQUIRE(acquire_error == OK);
+		if (acquire_error != OK) {
+			return;
+		}
 		operation = gate->begin_source_compile();
 		REQUIRE(operation != nullptr);
+		if (operation == nullptr) {
+			gate->force_release();
+			return;
+		}
 		MacOSGPUOffscreenStartupGate::publish_active_wave(gate);
 		MacOSGPUOffscreenStartupGate::clear_active_wave(gate);
 		gate->force_release();
@@ -224,15 +289,12 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate survives cleanup until a la
 	completion_thread.join();
 	CHECK(OS::get_singleton()->get_ticks_usec() - completion_started_at < 1000000);
 	CHECK(weak_gate.expired());
-
-	DirAccess::remove_absolute(lock_path);
-	DirAccess::remove_absolute(directory_path);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate rejects unsafe paths") {
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
 	CHECK(gate->acquire("relative.lock", 0, 5000) == ERR_INVALID_PARAMETER);
-	CHECK(gate->acquire(TestUtils::get_temp_path("."), 0, 5000) != OK);
+	CHECK(gate->acquire(OS::get_singleton()->get_temp_path(), 0, 5000) != OK);
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate active wave registry is explicit") {
