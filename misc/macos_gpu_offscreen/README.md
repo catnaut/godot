@@ -21,6 +21,11 @@ per-case limit with `--timeout SECONDS`.
 Add `--include-window-control` to create a short-lived ordinary macOS window
 and confirm that normal mode retains its unlimited frame-rate default.
 
+The public guide also documents the explicit
+`--gpu-offscreen-startup-gate <absolute-path>` admission option for cooperating
+worker batches. It is disabled by default and uses a bounded, crash-safe POSIX
+lock only around the pre-first-frame Metal source-library compilation wave.
+
 The deterministic Metal/Forward+ scene, main-`RenderingDevice` compute test,
 pre-final root-viewport diagnostic, offscreen logical-screen final-output
 readback, and comparison runner are documented in

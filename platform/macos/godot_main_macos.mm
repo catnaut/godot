@@ -74,6 +74,8 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 	bool has_editor_request = false;
 	bool has_project_manager_request = false;
 	bool has_parent_window_request = false;
+	bool has_gpu_offscreen_startup_gate = false;
+	bool has_gpu_offscreen_startup_gate_timeout = false;
 	const char *requested_rendering_driver = nullptr;
 	const char *requested_rendering_method = nullptr;
 	const char *requested_xr_mode = nullptr;
@@ -97,6 +99,10 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 		if (parsing_engine_arguments) {
 			if (strcmp(OS_MacOS::gpu_offscreen_arg, argv[i]) == 0) {
 				is_gpu_offscreen = true;
+			} else if (strcmp("--gpu-offscreen-startup-gate", argv[i]) == 0) {
+				has_gpu_offscreen_startup_gate = true;
+			} else if (strcmp("--gpu-offscreen-startup-gate-timeout", argv[i]) == 0) {
+				has_gpu_offscreen_startup_gate_timeout = true;
 			} else if (strcmp("--headless", argv[i]) == 0) {
 				has_explicit_headless = true;
 			} else if (strcmp("--embedded", argv[i]) == 0) {
@@ -147,6 +153,17 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 #if defined(METAL_ENABLED)
 	MetalRuntimeDiagnostics::set_gpu_offscreen_mode(is_gpu_offscreen);
 #endif
+
+	if ((has_gpu_offscreen_startup_gate || has_gpu_offscreen_startup_gate_timeout) && !is_gpu_offscreen) {
+		fprintf(stderr, "ERROR: --gpu-offscreen-startup-gate options require macOS GPU offscreen mode.\n");
+		godot_cleanup_profiler();
+		return EXIT_FAILURE;
+	}
+	if (has_gpu_offscreen_startup_gate_timeout && !has_gpu_offscreen_startup_gate) {
+		fprintf(stderr, "ERROR: --gpu-offscreen-startup-gate-timeout requires --gpu-offscreen-startup-gate.\n");
+		godot_cleanup_profiler();
+		return EXIT_FAILURE;
+	}
 
 	if (is_gpu_offscreen) {
 		const char *conflict = nullptr;

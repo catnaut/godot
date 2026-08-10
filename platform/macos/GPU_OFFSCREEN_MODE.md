@@ -90,6 +90,35 @@ DisplayServer path:
   --resolution 1280x720
 ```
 
+Large worker batches can explicitly serialize their Metal startup compilation
+wave on one machine by passing the same lock path:
+
+```sh
+install -d -m 700 /private/tmp/godot-offscreen-gate-$UID
+./bin/godot.macos.editor.dev.arm64 \
+  --gpu-offscreen \
+  --gpu-offscreen-startup-gate /private/tmp/godot-offscreen-gate-$UID/startup.lock \
+  --gpu-offscreen-startup-gate-timeout 60 \
+  --path /absolute/path/to/project
+```
+
+This admission gate is opt-in and macOS GPU-offscreen-only. Its immediate
+directory must be owned by the current user with mode `0700`; an existing lock
+file must be a single-link regular file owned by that user with mode `0600`.
+Godot opens it without following symlinks and fails closed if acquisition,
+validation, or the bounded lease watchdog cannot be established. A crash or
+normal cleanup closes the descriptor and releases the kernel lock; the stable
+lock file itself is intentionally not unlinked.
+
+The first real `frame_post_draw` closes the startup submission wave. Godot
+keeps the lock until all asynchronous Metal source-library compilations
+submitted before that boundary complete, then releases it once. The timeout is
+both the maximum acquisition wait and the maximum holder lease (60 seconds by
+default). Shaders compiled dynamically after the first completed frame are
+outside this startup-only coordination window. Runs which omit the option do
+not execute the gate path, and processes using different paths do not
+coordinate.
+
 Do not combine either spelling with `--headless`, `--embedded`, another
 `--display-driver`, `--wid`, a non-Metal rendering driver, or a rendering
 method other than Forward+. Selection is fail-closed: invalid combinations or
