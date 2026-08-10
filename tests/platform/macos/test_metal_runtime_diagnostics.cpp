@@ -65,6 +65,13 @@ TEST_CASE("[Metal][macOS] Runtime diagnostic JSON has stable names and values") 
 	for (uint32_t i = 0; i < MetalRuntimeDiagnostics::COUNTER_MAX; i++) {
 		snapshot.counters[i] = i + 3;
 	}
+	for (uint32_t i = 0; i < MetalRuntimeDiagnostics::GAUGE_MAX; i++) {
+		snapshot.gauges[i] = (i + 1) * 4096;
+	}
+	snapshot.process_nice = 5;
+	snapshot.process_qos_relative_priority = -2;
+	snapshot.process_activation_policy = 2;
+	snapshot.gpu_offscreen_mode = true;
 	// Keep context status internally consistent for this serialization check.
 	snapshot.counters[MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_CALLS] = 1;
 	snapshot.counters[MetalRuntimeDiagnostics::METAL_CONTEXT_INITIALIZE_SUCCESSES] = 1;
@@ -78,6 +85,10 @@ TEST_CASE("[Metal][macOS] Runtime diagnostic JSON has stable names and values") 
 	CHECK(json.rfind("{\"schema\":\"godot_metal_runtime_diagnostics_v1\",\"context_status\":\"initialized\"", 0) == 0);
 	CHECK(json.back() == '}');
 	CHECK(json.find('\n') == std::string::npos);
+	CHECK(json.find("\"gpu_offscreen_mode\":true") != std::string::npos);
+	CHECK(json.find("\"process_activation_policy\":\"prohibited\"") != std::string::npos);
+	CHECK(json.find("\"process_nice\":5") != std::string::npos);
+	CHECK(json.find("\"process_qos_relative_priority\":-2") != std::string::npos);
 	CHECK(std::string(MetalRuntimeDiagnostics::counter_name(MetalRuntimeDiagnostics::METAL_COMMAND_QUEUE_EXECUTE_CALLS_TOTAL)) == "metal_command_queue_execute_calls_total");
 
 	for (uint32_t i = 0; i < MetalRuntimeDiagnostics::COUNTER_MAX; i++) {
@@ -88,6 +99,19 @@ TEST_CASE("[Metal][macOS] Runtime diagnostic JSON has stable names and values") 
 		CHECK(json.find(field) != std::string::npos);
 	}
 	CHECK(std::string(MetalRuntimeDiagnostics::counter_name(MetalRuntimeDiagnostics::COUNTER_MAX)) == "invalid_counter");
+
+	for (uint32_t i = 0; i < MetalRuntimeDiagnostics::GAUGE_MAX; i++) {
+		const uint64_t expected = snapshot.gauges[i];
+		const std::string field = std::string("\"") +
+				MetalRuntimeDiagnostics::gauge_name(static_cast<MetalRuntimeDiagnostics::Gauge>(i)) +
+				"\":" + std::to_string(expected);
+		CHECK(json.find(field) != std::string::npos);
+	}
+	CHECK(std::string(MetalRuntimeDiagnostics::gauge_name(MetalRuntimeDiagnostics::GAUGE_MAX)) == "invalid_gauge");
+	CHECK(std::string(MetalRuntimeDiagnostics::activation_policy_name(-1)) == "unknown");
+	CHECK(std::string(MetalRuntimeDiagnostics::activation_policy_name(0)) == "regular");
+	CHECK(std::string(MetalRuntimeDiagnostics::activation_policy_name(1)) == "accessory");
+	CHECK(std::string(MetalRuntimeDiagnostics::activation_policy_name(2)) == "prohibited");
 }
 
 TEST_CASE("[Metal][macOS] Runtime diagnostic JSON fails closed on truncation") {

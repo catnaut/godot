@@ -35,6 +35,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 #if defined(METAL_ENABLED)
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/rendering_context_driver_metal.h"
 #endif
 #endif
@@ -76,6 +77,8 @@ Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &p_renderi
 		_finalize_rendering();
 		return err;
 	}
+	MetalRuntimeDiagnostics::set_offscreen_screen_texture_logical_bytes(
+			static_cast<uint64_t>(logical_size.x) * static_cast<uint64_t>(logical_size.y) * 4);
 
 	// RenderingServerDefault constructs and initializes the compositor after the
 	// DisplayServer factory returns, exactly as in normal Metal mode.
@@ -87,6 +90,9 @@ Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &p_renderi
 
 void DisplayServerMacOSOffscreen::_finalize_rendering() {
 #if defined(RD_ENABLED)
+#if defined(METAL_ENABLED)
+	MetalRuntimeDiagnostics::set_offscreen_screen_texture_logical_bytes(0);
+#endif
 	// The device owns backend resources created from the context, so it must be
 	// destroyed first on both normal shutdown and partial initialization.
 	if (rendering_device) {
@@ -249,6 +255,10 @@ void DisplayServerMacOSOffscreen::window_set_size(const Size2i p_size, DisplaySe
 #endif
 
 	logical_size = new_size;
+#if defined(METAL_ENABLED)
+	MetalRuntimeDiagnostics::set_offscreen_screen_texture_logical_bytes(
+			static_cast<uint64_t>(logical_size.x) * static_cast<uint64_t>(logical_size.y) * 4);
+#endif
 	if (rect_changed_callback.is_valid()) {
 		rect_changed_callback.call(Rect2i(Point2i(), logical_size));
 	}

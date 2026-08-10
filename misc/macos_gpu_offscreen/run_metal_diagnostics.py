@@ -74,7 +74,15 @@ def require_zero_report(name: str, report: dict[str, Any]) -> None:
     nonzero = {
         key: value
         for key, value in report.items()
-        if key not in {"schema", "context_status"} and value != 0
+        if key
+        not in {
+            "schema",
+            "context_status",
+            "gpu_offscreen_mode",
+            "process_activation_policy",
+            "process_qos_class",
+        }
+        and value != 0
     }
     if nonzero:
         raise RuntimeError(f"{name} has nonzero diagnostic counters: {nonzero}")

@@ -65,11 +65,46 @@ public:
 		METAL_COMMAND_QUEUE_EXECUTE_CALLS_TOTAL,
 		METAL_COMMAND_QUEUE_EXECUTE_AND_PRESENT_CALLS,
 		METAL_COMMAND_QUEUE_EXECUTE_AND_PRESENT_SWAP_CHAIN_ARGUMENTS,
+		METAL_COMMAND_BUFFERS_SUBMITTED_TOTAL,
+		METAL_COMMAND_BUFFERS_COMPLETED_TOTAL,
+		PROCESS_RESOURCE_SAMPLES_TOTAL,
+		PROCESS_TASK_INFO_SAMPLES_SUCCEEDED_TOTAL,
+		PROCESS_RUSAGE_SAMPLES_SUCCEEDED_TOTAL,
+		PROCESS_FD_SAMPLES_SUCCEEDED_TOTAL,
 		COUNTER_MAX,
+	};
+
+	enum Gauge : uint32_t {
+		METAL_DEVICE_CURRENT_ALLOCATED_BYTES,
+		METAL_DEVICE_PEAK_ALLOCATED_BYTES,
+		METAL_DEVICE_RECOMMENDED_MAX_WORKING_SET_BYTES,
+		METAL_COMMAND_BUFFERS_IN_FLIGHT,
+		METAL_COMMAND_BUFFERS_IN_FLIGHT_PEAK,
+		OFFSCREEN_SCREEN_TEXTURE_LOGICAL_BYTES,
+		OFFSCREEN_SCREEN_TEXTURE_LOGICAL_BYTES_PEAK,
+		PROCESS_RESIDENT_BYTES,
+		PROCESS_RESIDENT_BYTES_PEAK,
+		PROCESS_PHYSICAL_FOOTPRINT_BYTES,
+		PROCESS_PHYSICAL_FOOTPRINT_BYTES_PEAK,
+		PROCESS_VIRTUAL_BYTES,
+		PROCESS_VIRTUAL_BYTES_PEAK,
+		PROCESS_THREADS,
+		PROCESS_THREADS_PEAK,
+		PROCESS_FILE_DESCRIPTORS,
+		PROCESS_FILE_DESCRIPTORS_PEAK,
+		PROCESS_CPU_USER_NANOSECONDS,
+		PROCESS_CPU_SYSTEM_NANOSECONDS,
+		GAUGE_MAX,
 	};
 
 	struct Snapshot {
 		uint64_t counters[COUNTER_MAX] = {};
+		uint64_t gauges[GAUGE_MAX] = {};
+		int32_t process_nice = 0;
+		uint32_t process_qos_class = 0;
+		int32_t process_qos_relative_priority = 0;
+		int32_t process_activation_policy = -1;
+		bool gpu_offscreen_mode = false;
 	};
 
 	// Reads ENVIRONMENT_VARIABLE once and registers the process-exit report
@@ -77,10 +112,20 @@ public:
 	static void initialize_from_environment();
 	static bool is_enabled();
 	static void increment(Counter p_counter, uint64_t p_amount = 1);
+	static void sample_device_memory(uint64_t p_current_allocated_bytes, uint64_t p_recommended_max_working_set_bytes);
+	static void command_buffer_submitted();
+	static void command_buffer_completed();
+	static void set_offscreen_screen_texture_logical_bytes(uint64_t p_bytes);
+	static void sample_process_resources();
+	static void set_gpu_offscreen_mode(bool p_enabled);
+	static void set_process_activation_policy(int32_t p_policy);
 	static Snapshot snapshot();
 
 	static const char *counter_name(Counter p_counter);
+	static const char *gauge_name(Gauge p_gauge);
 	static const char *context_status(const Snapshot &p_snapshot);
+	static const char *qos_class_name(uint32_t p_qos_class);
+	static const char *activation_policy_name(int32_t p_policy);
 
 	// Formats one JSON object without a trailing newline. Returns the byte
 	// count excluding the null terminator, or zero when the buffer is too small.

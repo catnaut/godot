@@ -31,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cinttypes>
 #include <cstdio>
@@ -38,12 +39,28 @@
 #include <cstring>
 #include <mutex>
 
+#if defined(MACOS_ENABLED)
+#include <libproc.h>
+#include <pthread/qos.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+constexpr uint64_t PROCESS_SAMPLE_COMMAND_BUFFER_INTERVAL = 256;
+constexpr uint64_t PROCESS_SAMPLE_EARLY_COMMAND_BUFFER_LIMIT = 64;
 
 struct MetalRuntimeDiagnosticsState {
 	std::once_flag initialize_once;
 	std::atomic_bool enabled = false;
 	std::array<std::atomic<uint64_t>, MetalRuntimeDiagnostics::COUNTER_MAX> counters = {};
+	std::array<std::atomic<uint64_t>, MetalRuntimeDiagnostics::GAUGE_MAX> gauges = {};
+	std::atomic<int32_t> process_nice = 0;
+	std::atomic<uint32_t> process_qos_class = 0;
+	std::atomic<int32_t> process_qos_relative_priority = 0;
+	std::atomic<int32_t> process_activation_policy = -1;
+	std::atomic_bool gpu_offscreen_mode = false;
 };
 
 MetalRuntimeDiagnosticsState &get_state() {
@@ -67,6 +84,28 @@ bool append_format(char *p_buffer, size_t p_buffer_size, size_t &r_offset, const
 
 	r_offset += static_cast<size_t>(written);
 	return true;
+}
+
+void update_peak(std::atomic<uint64_t> &r_peak, uint64_t p_value) {
+	uint64_t peak = r_peak.load(std::memory_order_relaxed);
+	while (peak < p_value && !r_peak.compare_exchange_weak(peak, p_value, std::memory_order_relaxed)) {
+	}
+}
+
+void set_gauge(MetalRuntimeDiagnostics::Gauge p_gauge, uint64_t p_value) {
+	get_state().gauges[p_gauge].store(p_value, std::memory_order_relaxed);
+}
+
+void set_gauge_and_peak(MetalRuntimeDiagnostics::Gauge p_gauge, MetalRuntimeDiagnostics::Gauge p_peak_gauge, uint64_t p_value) {
+	MetalRuntimeDiagnosticsState &state = get_state();
+	state.gauges[p_gauge].store(p_value, std::memory_order_relaxed);
+	update_peak(state.gauges[p_peak_gauge], p_value);
+}
+
+void decrement_saturating(std::atomic<uint64_t> &r_value) {
+	uint64_t value = r_value.load(std::memory_order_relaxed);
+	while (value > 0 && !r_value.compare_exchange_weak(value, value - 1, std::memory_order_relaxed)) {
+	}
 }
 
 } // namespace
@@ -95,12 +134,125 @@ void MetalRuntimeDiagnostics::increment(Counter p_counter, uint64_t p_amount) {
 	get_state().counters[p_counter].fetch_add(p_amount, std::memory_order_relaxed);
 }
 
+void MetalRuntimeDiagnostics::sample_device_memory(uint64_t p_current_allocated_bytes, uint64_t p_recommended_max_working_set_bytes) {
+	if (!is_enabled()) {
+		return;
+	}
+	set_gauge_and_peak(METAL_DEVICE_CURRENT_ALLOCATED_BYTES, METAL_DEVICE_PEAK_ALLOCATED_BYTES, p_current_allocated_bytes);
+	set_gauge(METAL_DEVICE_RECOMMENDED_MAX_WORKING_SET_BYTES, p_recommended_max_working_set_bytes);
+}
+
+void MetalRuntimeDiagnostics::command_buffer_submitted() {
+	if (!is_enabled()) {
+		return;
+	}
+	MetalRuntimeDiagnosticsState &state = get_state();
+	const uint64_t submitted = state.counters[METAL_COMMAND_BUFFERS_SUBMITTED_TOTAL].fetch_add(1, std::memory_order_relaxed) + 1;
+	const uint64_t in_flight = state.gauges[METAL_COMMAND_BUFFERS_IN_FLIGHT].fetch_add(1, std::memory_order_relaxed) + 1;
+	update_peak(state.gauges[METAL_COMMAND_BUFFERS_IN_FLIGHT_PEAK], in_flight);
+	const bool early_power_of_two_sample = submitted <= PROCESS_SAMPLE_EARLY_COMMAND_BUFFER_LIMIT &&
+			(submitted & (submitted - 1)) == 0;
+	if (early_power_of_two_sample || submitted % PROCESS_SAMPLE_COMMAND_BUFFER_INTERVAL == 0) {
+		sample_process_resources();
+	}
+}
+
+void MetalRuntimeDiagnostics::command_buffer_completed() {
+	if (!is_enabled()) {
+		return;
+	}
+	MetalRuntimeDiagnosticsState &state = get_state();
+	state.counters[METAL_COMMAND_BUFFERS_COMPLETED_TOTAL].fetch_add(1, std::memory_order_relaxed);
+	decrement_saturating(state.gauges[METAL_COMMAND_BUFFERS_IN_FLIGHT]);
+}
+
+void MetalRuntimeDiagnostics::set_offscreen_screen_texture_logical_bytes(uint64_t p_bytes) {
+	if (!is_enabled()) {
+		return;
+	}
+	set_gauge_and_peak(OFFSCREEN_SCREEN_TEXTURE_LOGICAL_BYTES, OFFSCREEN_SCREEN_TEXTURE_LOGICAL_BYTES_PEAK, p_bytes);
+}
+
+void MetalRuntimeDiagnostics::sample_process_resources() {
+	if (!is_enabled()) {
+		return;
+	}
+	MetalRuntimeDiagnosticsState &state = get_state();
+	state.counters[PROCESS_RESOURCE_SAMPLES_TOTAL].fetch_add(1, std::memory_order_relaxed);
+
+#if defined(MACOS_ENABLED)
+	const int pid = getpid();
+	proc_taskinfo task_info = {};
+	if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task_info, sizeof(task_info)) == sizeof(task_info)) {
+		state.counters[PROCESS_TASK_INFO_SAMPLES_SUCCEEDED_TOTAL].fetch_add(1, std::memory_order_relaxed);
+		set_gauge_and_peak(PROCESS_RESIDENT_BYTES, PROCESS_RESIDENT_BYTES_PEAK, task_info.pti_resident_size);
+		set_gauge_and_peak(PROCESS_VIRTUAL_BYTES, PROCESS_VIRTUAL_BYTES_PEAK, task_info.pti_virtual_size);
+		set_gauge_and_peak(PROCESS_THREADS, PROCESS_THREADS_PEAK, static_cast<uint64_t>(task_info.pti_threadnum));
+	}
+
+	rusage_info_v4 usage = {};
+	if (proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&usage)) == 0) {
+		state.counters[PROCESS_RUSAGE_SAMPLES_SUCCEEDED_TOTAL].fetch_add(1, std::memory_order_relaxed);
+		set_gauge(PROCESS_CPU_USER_NANOSECONDS, usage.ri_user_time);
+		set_gauge(PROCESS_CPU_SYSTEM_NANOSECONDS, usage.ri_system_time);
+		set_gauge_and_peak(PROCESS_PHYSICAL_FOOTPRINT_BYTES, PROCESS_PHYSICAL_FOOTPRINT_BYTES_PEAK, usage.ri_phys_footprint);
+		update_peak(state.gauges[PROCESS_PHYSICAL_FOOTPRINT_BYTES_PEAK], usage.ri_lifetime_max_phys_footprint);
+	}
+
+	const int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nullptr, 0);
+	if (fd_bytes >= 0) {
+		state.counters[PROCESS_FD_SAMPLES_SUCCEEDED_TOTAL].fetch_add(1, std::memory_order_relaxed);
+		set_gauge_and_peak(PROCESS_FILE_DESCRIPTORS, PROCESS_FILE_DESCRIPTORS_PEAK,
+				static_cast<uint64_t>(fd_bytes) / sizeof(proc_fdinfo));
+	}
+
+	rusage basic_usage = {};
+	if (getrusage(RUSAGE_SELF, &basic_usage) == 0) {
+		// Darwin reports ru_maxrss in bytes, unlike Linux where it is KiB.
+		update_peak(state.gauges[PROCESS_RESIDENT_BYTES_PEAK], static_cast<uint64_t>(basic_usage.ru_maxrss));
+	}
+
+	errno = 0;
+	const int nice_value = getpriority(PRIO_PROCESS, 0);
+	if (errno == 0) {
+		state.process_nice.store(nice_value, std::memory_order_relaxed);
+	}
+
+	qos_class_t qos_class = QOS_CLASS_UNSPECIFIED;
+	int relative_priority = 0;
+	if (pthread_get_qos_class_np(pthread_self(), &qos_class, &relative_priority) == 0) {
+		state.process_qos_class.store(static_cast<uint32_t>(qos_class), std::memory_order_relaxed);
+		state.process_qos_relative_priority.store(relative_priority, std::memory_order_relaxed);
+	}
+#endif
+}
+
+void MetalRuntimeDiagnostics::set_gpu_offscreen_mode(bool p_enabled) {
+	if (is_enabled()) {
+		get_state().gpu_offscreen_mode.store(p_enabled, std::memory_order_relaxed);
+	}
+}
+
+void MetalRuntimeDiagnostics::set_process_activation_policy(int32_t p_policy) {
+	if (is_enabled()) {
+		get_state().process_activation_policy.store(p_policy, std::memory_order_relaxed);
+	}
+}
+
 MetalRuntimeDiagnostics::Snapshot MetalRuntimeDiagnostics::snapshot() {
 	Snapshot result;
 	MetalRuntimeDiagnosticsState &state = get_state();
 	for (uint32_t i = 0; i < COUNTER_MAX; i++) {
 		result.counters[i] = state.counters[i].load(std::memory_order_relaxed);
 	}
+	for (uint32_t i = 0; i < GAUGE_MAX; i++) {
+		result.gauges[i] = state.gauges[i].load(std::memory_order_relaxed);
+	}
+	result.process_nice = state.process_nice.load(std::memory_order_relaxed);
+	result.process_qos_class = state.process_qos_class.load(std::memory_order_relaxed);
+	result.process_qos_relative_priority = state.process_qos_relative_priority.load(std::memory_order_relaxed);
+	result.process_activation_policy = state.process_activation_policy.load(std::memory_order_relaxed);
+	result.gpu_offscreen_mode = state.gpu_offscreen_mode.load(std::memory_order_relaxed);
 	return result;
 }
 
@@ -129,12 +281,47 @@ const char *MetalRuntimeDiagnostics::counter_name(Counter p_counter) {
 		"metal_command_queue_execute_calls_total",
 		"metal_command_queue_execute_and_present_calls",
 		"metal_command_queue_execute_and_present_swap_chain_arguments",
+		"metal_command_buffers_submitted_total",
+		"metal_command_buffers_completed_total",
+		"process_resource_samples_total",
+		"process_task_info_samples_succeeded_total",
+		"process_rusage_samples_succeeded_total",
+		"process_fd_samples_succeeded_total",
 	};
 
 	if (p_counter >= COUNTER_MAX) {
 		return "invalid_counter";
 	}
 	return NAMES[p_counter];
+}
+
+const char *MetalRuntimeDiagnostics::gauge_name(Gauge p_gauge) {
+	static constexpr const char *NAMES[GAUGE_MAX] = {
+		"metal_device_current_allocated_bytes",
+		"metal_device_peak_allocated_bytes",
+		"metal_device_recommended_max_working_set_bytes",
+		"metal_command_buffers_in_flight",
+		"metal_command_buffers_in_flight_peak",
+		"offscreen_screen_texture_logical_bytes",
+		"offscreen_screen_texture_logical_bytes_peak",
+		"process_resident_bytes",
+		"process_resident_bytes_peak",
+		"process_physical_footprint_bytes",
+		"process_physical_footprint_bytes_peak",
+		"process_virtual_bytes",
+		"process_virtual_bytes_peak",
+		"process_threads",
+		"process_threads_peak",
+		"process_file_descriptors",
+		"process_file_descriptors_peak",
+		"process_cpu_user_nanoseconds",
+		"process_cpu_system_nanoseconds",
+	};
+
+	if (p_gauge >= GAUGE_MAX) {
+		return "invalid_gauge";
+	}
+	return NAMES[p_gauge];
 }
 
 const char *MetalRuntimeDiagnostics::context_status(const Snapshot &p_snapshot) {
@@ -159,6 +346,43 @@ const char *MetalRuntimeDiagnostics::context_status(const Snapshot &p_snapshot) 
 	return "initialized";
 }
 
+const char *MetalRuntimeDiagnostics::qos_class_name(uint32_t p_qos_class) {
+#if defined(MACOS_ENABLED)
+	switch (static_cast<qos_class_t>(p_qos_class)) {
+		case QOS_CLASS_USER_INTERACTIVE:
+			return "user_interactive";
+		case QOS_CLASS_USER_INITIATED:
+			return "user_initiated";
+		case QOS_CLASS_DEFAULT:
+			return "default";
+		case QOS_CLASS_UTILITY:
+			return "utility";
+		case QOS_CLASS_BACKGROUND:
+			return "background";
+		case QOS_CLASS_UNSPECIFIED:
+		default:
+			return "unspecified";
+	}
+#else
+	return "unsupported";
+#endif
+}
+
+const char *MetalRuntimeDiagnostics::activation_policy_name(int32_t p_policy) {
+	// NSApplicationActivationPolicy values are stable ABI. Keeping AppKit out of
+	// this C++ translation unit also ensures diagnostics cannot instantiate NSApp.
+	switch (p_policy) {
+		case 0:
+			return "regular";
+		case 1:
+			return "accessory";
+		case 2:
+			return "prohibited";
+		default:
+			return "unknown";
+	}
+}
+
 size_t MetalRuntimeDiagnostics::format_json(const Snapshot &p_snapshot, char *p_buffer, size_t p_buffer_size) {
 	if (p_buffer == nullptr || p_buffer_size == 0) {
 		return 0;
@@ -167,13 +391,26 @@ size_t MetalRuntimeDiagnostics::format_json(const Snapshot &p_snapshot, char *p_
 
 	size_t offset = 0;
 	if (!append_format(p_buffer, p_buffer_size, offset,
-			"{\"schema\":\"%s\",\"context_status\":\"%s\"", SCHEMA, context_status(p_snapshot))) {
+			"{\"schema\":\"%s\",\"context_status\":\"%s\",\"gpu_offscreen_mode\":%s,\"process_activation_policy\":\"%s\",\"process_qos_class\":\"%s\",\"process_nice\":%" PRId32 ",\"process_qos_relative_priority\":%" PRId32,
+			SCHEMA,
+			context_status(p_snapshot),
+			p_snapshot.gpu_offscreen_mode ? "true" : "false",
+			activation_policy_name(p_snapshot.process_activation_policy),
+			qos_class_name(p_snapshot.process_qos_class),
+			p_snapshot.process_nice,
+			p_snapshot.process_qos_relative_priority)) {
 		return 0;
 	}
 
 	for (uint32_t i = 0; i < COUNTER_MAX; i++) {
 		if (!append_format(p_buffer, p_buffer_size, offset,
 				",\"%s\":%" PRIu64, counter_name(static_cast<Counter>(i)), p_snapshot.counters[i])) {
+			return 0;
+		}
+	}
+	for (uint32_t i = 0; i < GAUGE_MAX; i++) {
+		if (!append_format(p_buffer, p_buffer_size, offset,
+				",\"%s\":%" PRIu64, gauge_name(static_cast<Gauge>(i)), p_snapshot.gauges[i])) {
 			return 0;
 		}
 	}
@@ -185,6 +422,11 @@ size_t MetalRuntimeDiagnostics::format_json(const Snapshot &p_snapshot, char *p_
 }
 
 void MetalRuntimeDiagnostics::_report_at_exit() {
+	const Snapshot before_report = snapshot();
+	if (before_report.counters[METAL_CONTEXT_INITIALIZE_CALLS] > 0 ||
+			before_report.counters[PROCESS_RESOURCE_SAMPLES_TOTAL] > 0) {
+		sample_process_resources();
+	}
 	char report[4096];
 	const size_t length = format_json(snapshot(), report, sizeof(report));
 	if (length == 0 || length + 1 >= sizeof(report)) {

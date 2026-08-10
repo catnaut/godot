@@ -208,6 +208,37 @@ A valid offscreen run initializes Metal and submits command buffers while all
 window, Surface, layer, swapchain, drawable, and present counters remain zero.
 Diagnostics are opt-in and do not change the default path.
 
+The same record includes an additive resource snapshot. The most useful fields
+for comparing agent workloads are:
+
+- `metal_device_current_allocated_bytes`,
+  `metal_device_peak_allocated_bytes`, and
+  `metal_device_recommended_max_working_set_bytes`, sourced from the real
+  `MTLDevice`;
+- `metal_command_buffers_in_flight` and
+  `metal_command_buffers_in_flight_peak`; completion is observed with a Metal
+  completion handler and diagnostics never waits for it;
+- `offscreen_screen_texture_logical_bytes_peak`, the BGRA8 logical output
+  payload (the current value is zero after normal output destruction);
+- sampled current/peak process RSS, physical footprint, virtual size, thread
+  count, and file-descriptor count, plus cumulative CPU time; and
+- `process_activation_policy`, the sampling thread's QoS class, and process
+  nice value.
+
+Short runs are sampled after command-buffer submissions 1, 2, 4, 8, 16, 32,
+and 64. Longer runs are then sampled every 256 submissions. There is still
+only one JSON write at normal process exit. Peaks for RSS and physical
+footprint also use the kernel's lifetime peak values; thread and FD peaks are
+sampled peaks. Values named `current` may describe teardown and should not be
+substituted for the corresponding peak when sizing concurrency.
+
+Offscreen mode does not change nice, QoS, or App Nap policy. Lowering process
+nice or thread QoS can reduce foreground interference but also changes render
+and compute latency; App Nap can suspend a windowless worker. These remain
+explicit deployment choices rather than renderer defaults. The existing
+windowless lifecycle and prohibited activation policy are the safe default
+user-impact controls.
+
 The repository includes deterministic validation tools under
 `misc/macos_gpu_offscreen`:
 

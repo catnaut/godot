@@ -134,6 +134,7 @@ RDD::BufferID RenderingDeviceDriverMetal::buffer_create(uint64_t p_size, BitFiel
 	buf_info->metal_buffer = NS::TransferPtr(obj);
 
 	_track_resource(buf_info->metal_buffer.get());
+	_diagnostics_sample_device_memory();
 
 	return BufferID(buf_info);
 }
@@ -153,6 +154,7 @@ void RenderingDeviceDriverMetal::buffer_free(BufferID p_buffer) {
 	} else {
 		memdelete(buf_info);
 	}
+	_diagnostics_sample_device_memory();
 }
 
 uint64_t RenderingDeviceDriverMetal::buffer_get_allocation_size(BufferID p_buffer) {
@@ -410,6 +412,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	ERR_FAIL_NULL_V_MSG(obj, TextureID(), "Unable to create texture.");
 
 	_track_resource(obj);
+	_diagnostics_sample_device_memory();
 
 	return TextureID(reinterpret_cast<uint64_t>(obj));
 }
@@ -426,6 +429,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_from_extension(uint64_
 	}
 
 	_track_resource(res);
+	_diagnostics_sample_device_memory();
 
 	return TextureID(reinterpret_cast<uint64_t>(res));
 }
@@ -467,6 +471,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_shared(TextureID p_ori
 	MTL::Texture *obj = src_texture->newTextureView(format, src_texture->textureType(), NS::Range::Make(0, src_texture->mipmapLevelCount()), NS::Range::Make(0, slices), swizzle);
 	ERR_FAIL_NULL_V_MSG(obj, TextureID(), "Unable to create shared texture");
 	_track_resource(obj);
+	_diagnostics_sample_device_memory();
 	return TextureID(reinterpret_cast<uint64_t>(obj));
 }
 
@@ -522,6 +527,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create_shared_from_slice(Text
 	MTL::Texture *obj = src_texture->newTextureView(format, textureType, NS::Range::Make(p_mipmap, p_mipmaps), NS::Range::Make(p_layer, p_layers), swizzle);
 	ERR_FAIL_NULL_V_MSG(obj, TextureID(), "Unable to create shared texture");
 	_track_resource(obj);
+	_diagnostics_sample_device_memory();
 	return TextureID(reinterpret_cast<uint64_t>(obj));
 }
 
@@ -529,6 +535,7 @@ void RenderingDeviceDriverMetal::texture_free(TextureID p_texture) {
 	MTL::Texture *obj = reinterpret_cast<MTL::Texture *>(p_texture.id);
 	_untrack_resource(obj);
 	obj->release();
+	_diagnostics_sample_device_memory();
 }
 
 uint64_t RenderingDeviceDriverMetal::texture_get_allocation_size(TextureID p_texture) {
@@ -2503,6 +2510,12 @@ void RenderingDeviceDriverMetal::_copy_queue_flush() {
 
 	copy_queue_blit_encoder.get()->endEncoding();
 	copy_queue_blit_encoder.reset();
+	if (MetalRuntimeDiagnostics::is_enabled()) {
+		MetalRuntimeDiagnostics::command_buffer_submitted();
+		copy_queue_command_buffer.get()->addCompletedHandler([](MTL::CommandBuffer *) {
+			MetalRuntimeDiagnostics::command_buffer_completed();
+		});
+	}
 	copy_queue_command_buffer.get()->commit();
 	copy_queue_command_buffer.get()->waitUntilCompleted();
 	copy_queue_command_buffer.reset();
@@ -2538,6 +2551,17 @@ Error RenderingDeviceDriverMetal::_copy_queue_initialize() {
 
 uint64_t RenderingDeviceDriverMetal::get_total_memory_used() {
 	return device->currentAllocatedSize();
+}
+
+void RenderingDeviceDriverMetal::_diagnostics_sample_device_memory() const {
+	if (!MetalRuntimeDiagnostics::is_enabled() || device == nullptr) {
+		return;
+	}
+	uint64_t recommended_max_working_set = 0;
+#if TARGET_OS_OSX
+	recommended_max_working_set = device->recommendedMaxWorkingSetSize();
+#endif
+	MetalRuntimeDiagnostics::sample_device_memory(device->currentAllocatedSize(), recommended_max_working_set);
 }
 
 uint64_t RenderingDeviceDriverMetal::get_lazily_memory_used() {
@@ -2756,6 +2780,7 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
+	_diagnostics_sample_device_memory();
 	for (KeyValue<SHA256Digest, ShaderCacheEntry *> &kv : _shader_cache) {
 		memdelete(kv.value);
 	}
@@ -2777,6 +2802,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 
 Error RenderingDeviceDriverMetal::_create_device() {
 	device = context_driver->get_metal_device();
+	_diagnostics_sample_device_memory();
 
 	device_scope = NS::TransferPtr(MTL::CaptureManager::sharedCaptureManager()->newCaptureScope(device));
 	device_scope->setLabel(MTLSTR("Godot Frame"));

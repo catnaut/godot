@@ -186,6 +186,9 @@ public:
 
 #pragma mark - Memory
 
+protected:
+	void _diagnostics_sample_device_memory() const;
+
 #pragma mark - Buffers
 
 public:

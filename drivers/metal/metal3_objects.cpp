@@ -50,6 +50,7 @@
 
 #include "metal3_objects.h"
 
+#include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/metal_utils.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_device_driver_metal3.h"
@@ -121,6 +122,13 @@ void MDCommandBuffer::commit() {
 			_scratch.clear_changed();
 			_frame_state.rs->commit();
 		}
+	}
+	if (MetalRuntimeDiagnostics::is_enabled()) {
+		MetalRuntimeDiagnostics::command_buffer_submitted();
+		commandBuffer->addCompletedHandler([](MTL::CommandBuffer *) {
+			MetalRuntimeDiagnostics::command_buffer_completed();
+		});
+		device_driver->_diagnostics_sample_device_memory();
 	}
 	commandBuffer->commit();
 	commandBuffer.reset();

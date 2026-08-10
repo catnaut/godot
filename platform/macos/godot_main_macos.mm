@@ -144,6 +144,10 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 		argsc++;
 	}
 
+#if defined(METAL_ENABLED)
+	MetalRuntimeDiagnostics::set_gpu_offscreen_mode(is_gpu_offscreen);
+#endif
+
 	if (is_gpu_offscreen) {
 		const char *conflict = nullptr;
 		if (has_explicit_headless) {
@@ -214,6 +218,14 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 		ProcessSerialNumber psn = { 0, kCurrentProcess };
 		(void)TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
 	}
+
+#if defined(METAL_ENABLED)
+	if (MetalRuntimeDiagnostics::is_enabled() && !is_headless) {
+		NSRunningApplication *current_application = [NSRunningApplication currentApplication];
+		MetalRuntimeDiagnostics::set_process_activation_policy(static_cast<int32_t>(current_application.activationPolicy));
+		MetalRuntimeDiagnostics::sample_process_resources();
+	}
+#endif
 
 	// We must override main when testing is enabled.
 	TEST_MAIN_OVERRIDE

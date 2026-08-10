@@ -39,6 +39,20 @@
 
 namespace MTL3 {
 
+namespace {
+
+void commit_diagnostic_command_buffer(MTL::CommandBuffer *p_command_buffer) {
+	if (MetalRuntimeDiagnostics::is_enabled()) {
+		MetalRuntimeDiagnostics::command_buffer_submitted();
+		p_command_buffer->addCompletedHandler([](MTL::CommandBuffer *) {
+			MetalRuntimeDiagnostics::command_buffer_completed();
+		});
+	}
+	p_command_buffer->commit();
+}
+
+} // namespace
+
 #pragma mark - FenceEvent / FenceSemaphore
 
 void RenderingDeviceDriverMetal::FenceEvent::signal(MTL::CommandBuffer *p_cb) {
@@ -225,7 +239,7 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 			Semaphore *sem = (Semaphore *)p_wait_sem[i].id;
 			cb->encodeWait(sem->event.get(), sem->value);
 		}
-		cb->commit();
+		commit_diagnostic_command_buffer(cb);
 	}
 
 	for (uint32_t i = 0; i < size - 1; i++) {
@@ -321,7 +335,7 @@ Error RenderingDeviceDriverMetal::_execute_and_present_barriers(CommandQueueID p
 			sem->value++;
 			cb->encodeSignalEvent(sem->event.get(), sem->value);
 		}
-		cb->commit();
+		commit_diagnostic_command_buffer(cb);
 	}
 
 	return OK;
