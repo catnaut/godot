@@ -278,6 +278,72 @@ customization pass may still compile from source, and baked libraries are tied
 to the selected minimum OS, MSL version, and Apple GPU family. The source
 fallback must remain intact.
 
+#### Live export-agent probe: no binary bake produced
+
+A subsequent bounded probe tested whether the current macOS agent could
+actually produce the binary-bearing PCK required by the experiment above. It
+used a fresh copy of the validation fixture, an ARM64 macOS export preset with
+`shader_baker/enabled=true`, Forward+ and Metal, and a normal logged-in macOS
+display session. The export was pack-only; it did not use GPU offscreen or
+headless mode. The editor command was launched outside the command sandbox in
+its own process group with a 180-second hard timeout and once-per-second load,
+available-memory, and child-count guards.
+
+The export reached the real shader-baker path:
+
+- `savepack` reported 102 packing steps;
+- `baking_shaders` reported 339 shader-bake steps;
+- progress reached 14% before the resource gate stopped the process group;
+- at 27.988 seconds, one-minute load rose from 12.053 to 16.453 and crossed
+  the fixed limit of 15;
+- free-memory percentage stayed at 79%; and
+- the process-group population peaked at 27.
+
+The guard sent `SIGTERM` to the whole process group. Godot exited with `-15`,
+no final PCK was published, and no runtime N=1 or N=4 measurement was allowed.
+The only pack output was the incomplete 28 KiB temporary file
+`gpu_validation_baked.pck-14268A`; it is not a consumable export and must not
+be used to infer runtime cache coverage.
+
+Two independent prerequisites failed before runtime validation:
+
+1. The editor logged `WorkerThreadPool: 10 threads, 7 max low-priority` even
+   though the temporary project's `threading/worker_pool/max_threads` was set
+   to 2. This matches `Main::setup()`: editor and project-manager processes
+   initialize the worker pool with the automatic count, while the project
+   setting and the GPU-offscreen automatic cap apply only to non-editor game
+   processes. The project setting is therefore not an effective concurrency
+   control for command-line shader-baker export. The observed process-group
+   peak and load-gate trip are the practical consequence.
+2. The baker emitted `Metal shader baking limited to SPIR-V: Unable to
+   determine toolchain properties to compile .metallib`. The agent has
+   `/Library/Developer/CommandLineTools`, but no `/Applications/Xcode.app`,
+   and neither `metal` nor `metal-dsymutil` exists in the command-line-tools
+   installation. `RenderingShaderContainerMetal` probes the toolchain through
+   `xcrun -sdk macosx metal`. If that probe fails, it retains MSL source in the
+   container but never assigns a nonzero `StageData::library_size`.
+
+Consequently, this agent cannot currently generate the `library_size > 0`
+containers needed to reduce runtime `newLibrary(source)` calls. Letting this
+particular export finish would at best produce the documented source/SPIR-V
+fallback, not a binary-library A/B candidate. A future binary-bake campaign
+requires a complete Xcode/Metal toolchain and a real export-time concurrency
+limit before re-running the same hard gates. Successful process exit alone is
+not sufficient: the gate must require a final PCK, nonzero binary-container
+coverage, positive runtime binary-library loads, reduced source-library calls,
+and unchanged fixture compute and output hashes before N=4 is attempted.
+
+The preserved negative-result artifacts are:
+
+- `/private/tmp/godot-metal-shader-baker-live-2402f00-v2/results/export_guard.json`
+- `/private/tmp/godot-metal-shader-baker-live-2402f00-v2/logs/export.stdout`
+- `/private/tmp/godot-metal-shader-baker-live-2402f00-v2/logs/export.stderr`
+
+An earlier sandboxed 45-second control did not reach an observable export
+result and produced no PCK. Its artifacts are under
+`/private/tmp/godot-metal-shader-baker-live-2402f00-v1`; it was not retried or
+combined with the logged-in-session result.
+
 ### 2. Optional launch staggering for process farms
 
 The N=4 data shows a host-wide compiler tail even after a sequential seed.
