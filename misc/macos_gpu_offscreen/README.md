@@ -82,6 +82,11 @@ and resize/parity validation contract are documented in
 rules are in
 [FINAL_OUTPUT_PARITY_CONTRACT.md](FINAL_OUTPUT_PARITY_CONTRACT.md).
 
+The warm-cache Metal shader startup path, its exact 311 source-library request
+accounting, immediate-versus-lazy N=1/N=4 results, and safer optimization
+candidates are documented in
+[METAL_SHADER_STARTUP_AUDIT.md](METAL_SHADER_STARTUP_AUDIT.md).
+
 ## Native-window probes
 
 These development-only tools provide two independent checks for the strict
