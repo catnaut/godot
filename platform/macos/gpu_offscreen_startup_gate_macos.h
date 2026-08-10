@@ -34,45 +34,38 @@
 #include "core/string/ustring.h"
 #include "drivers/metal/metal_shader_compile_startup_wave.h"
 
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
 
 class MacOSGPUOffscreenStartupGate final : public MetalShaderCompileStartupWave {
-	mutable std::mutex mutex;
-	std::condition_variable lease_condition;
+	struct LeaseState;
+	struct LeaseThreadContext;
+	std::shared_ptr<LeaseState> lease_state;
 	pthread_t lease_thread = {};
-	std::chrono::steady_clock::time_point lease_deadline;
-	int lock_fd = -1;
-	uint32_t outstanding_source_compiles = 0;
-	uint64_t lease_generation = 0;
-	bool submission_wave_open = false;
-	bool acquiring = false;
-	bool acquisition_cancelled = false;
 	bool lease_thread_started = false;
-	bool lease_timed_out = false;
-	String lock_path;
 
 	static std::mutex active_wave_mutex;
 	static std::weak_ptr<MetalShaderCompileStartupWave> active_wave;
 
-	int _detach_lock_if_drained_locked();
-	void _wait_for_lease_timeout();
+	static int _detach_lock_if_drained_locked(const std::shared_ptr<LeaseState> &p_state);
+	static void _wait_for_lease_timeout(const std::shared_ptr<LeaseState> &p_state, uint64_t p_generation);
 	static void *_lease_thread_main(void *p_userdata);
-	void _join_lease_thread();
+	Error _join_lease_thread();
 	bool _source_compile_started() override;
 	void _source_compile_completed() override;
 
 public:
+	MacOSGPUOffscreenStartupGate();
+
 	Error acquire(const String &p_absolute_lock_path, uint64_t p_acquire_timeout_msec, uint64_t p_lease_timeout_msec);
 	void close_submission_wave() override;
 	void force_release();
 
 	bool is_lock_held() const;
 	bool is_submission_wave_open() const;
+	bool is_waiting_for_lock() const;
 	bool did_lease_timeout() const;
 	uint32_t get_outstanding_source_compile_count() const;
 	String get_lock_path() const;

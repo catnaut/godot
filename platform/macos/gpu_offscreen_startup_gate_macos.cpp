@@ -32,42 +32,68 @@
 
 #include "core/error/error_macros.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <fcntl.h>
+#include <memory>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
+struct MacOSGPUOffscreenStartupGate::LeaseState {
+	mutable std::mutex mutex;
+	std::condition_variable condition;
+	std::chrono::steady_clock::time_point deadline;
+	int lock_fd = -1;
+	uint32_t outstanding_source_compiles = 0;
+	uint64_t generation = 0;
+	bool submission_wave_open = false;
+	bool acquiring = false;
+	bool acquisition_cancelled = false;
+	bool waiting_for_lock = false;
+	bool lease_timed_out = false;
+	String lock_path;
+};
+
+struct MacOSGPUOffscreenStartupGate::LeaseThreadContext {
+	std::shared_ptr<LeaseState> state;
+	uint64_t generation = 0;
+};
+
 std::mutex MacOSGPUOffscreenStartupGate::active_wave_mutex;
 std::weak_ptr<MetalShaderCompileStartupWave> MacOSGPUOffscreenStartupGate::active_wave;
 
-int MacOSGPUOffscreenStartupGate::_detach_lock_if_drained_locked() {
-	if (submission_wave_open || outstanding_source_compiles != 0 || lock_fd < 0) {
+MacOSGPUOffscreenStartupGate::MacOSGPUOffscreenStartupGate() :
+		lease_state(std::make_shared<LeaseState>()) {
+}
+
+int MacOSGPUOffscreenStartupGate::_detach_lock_if_drained_locked(const std::shared_ptr<LeaseState> &p_state) {
+	if (p_state->submission_wave_open || p_state->outstanding_source_compiles != 0 || p_state->lock_fd < 0) {
 		return -1;
 	}
 
-	const int fd = lock_fd;
-	lock_fd = -1;
-	lock_path = String();
+	const int fd = p_state->lock_fd;
+	p_state->lock_fd = -1;
+	p_state->lock_path = String();
 	return fd;
 }
 
-void MacOSGPUOffscreenStartupGate::_wait_for_lease_timeout() {
+void MacOSGPUOffscreenStartupGate::_wait_for_lease_timeout(const std::shared_ptr<LeaseState> &p_state, uint64_t p_generation) {
 	int fd = -1;
 	{
-		std::unique_lock<std::mutex> lock(mutex);
-		const uint64_t generation = lease_generation;
-		const bool released = lease_condition.wait_until(lock, lease_deadline, [this, generation]() {
-			return lock_fd < 0 || lease_generation != generation;
+		std::unique_lock<std::mutex> lock(p_state->mutex);
+		const bool released = p_state->condition.wait_until(lock, p_state->deadline, [p_state, p_generation]() {
+			return p_state->lock_fd < 0 || p_state->generation != p_generation;
 		});
-		if (!released && lock_fd >= 0 && lease_generation == generation) {
-			fd = lock_fd;
-			lock_fd = -1;
-			lock_path = String();
-			submission_wave_open = false;
-			lease_timed_out = true;
+		if (!released && p_state->lock_fd >= 0 && p_state->generation == p_generation) {
+			fd = p_state->lock_fd;
+			p_state->lock_fd = -1;
+			p_state->lock_path = String();
+			p_state->submission_wave_open = false;
+			p_state->lease_timed_out = true;
 		}
 	}
 	if (fd >= 0) {
@@ -76,77 +102,98 @@ void MacOSGPUOffscreenStartupGate::_wait_for_lease_timeout() {
 }
 
 void *MacOSGPUOffscreenStartupGate::_lease_thread_main(void *p_userdata) {
-	MacOSGPUOffscreenStartupGate *gate = static_cast<MacOSGPUOffscreenStartupGate *>(p_userdata);
-	gate->_wait_for_lease_timeout();
+	std::unique_ptr<LeaseThreadContext> context(static_cast<LeaseThreadContext *>(p_userdata));
+	_wait_for_lease_timeout(context->state, context->generation);
 	return nullptr;
 }
 
-void MacOSGPUOffscreenStartupGate::_join_lease_thread() {
+Error MacOSGPUOffscreenStartupGate::_join_lease_thread() {
 	pthread_t thread = {};
 	{
-		std::lock_guard<std::mutex> lock(mutex);
+		std::lock_guard<std::mutex> lock(lease_state->mutex);
 		if (!lease_thread_started) {
-			return;
+			return OK;
 		}
 		thread = lease_thread;
-		lease_thread_started = false;
 	}
 	const int join_error = pthread_join(thread, nullptr);
-	ERR_FAIL_COND_MSG(join_error != 0, "Failed to join the macOS GPU offscreen startup gate lease thread.");
+	if (join_error != 0) {
+		return ERR_CANT_ACQUIRE_RESOURCE;
+	}
+	{
+		std::lock_guard<std::mutex> lock(lease_state->mutex);
+		if (lease_thread_started && pthread_equal(lease_thread, thread)) {
+			lease_thread = {};
+			lease_thread_started = false;
+		}
+	}
+	return OK;
 }
 
 bool MacOSGPUOffscreenStartupGate::_source_compile_started() {
-	std::lock_guard<std::mutex> lock(mutex);
-	if (!submission_wave_open || lock_fd < 0) {
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	if (!lease_state->submission_wave_open || lease_state->lock_fd < 0) {
 		return false;
 	}
-	outstanding_source_compiles++;
+	lease_state->outstanding_source_compiles++;
 	return true;
 }
 
 void MacOSGPUOffscreenStartupGate::_source_compile_completed() {
 	int fd = -1;
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		DEV_ASSERT(outstanding_source_compiles > 0);
-		if (outstanding_source_compiles == 0) {
+		std::lock_guard<std::mutex> lock(lease_state->mutex);
+		DEV_ASSERT(lease_state->outstanding_source_compiles > 0);
+		if (lease_state->outstanding_source_compiles == 0) {
 			return;
 		}
-		outstanding_source_compiles--;
-		fd = _detach_lock_if_drained_locked();
+		lease_state->outstanding_source_compiles--;
+		fd = _detach_lock_if_drained_locked(lease_state);
 	}
 	if (fd >= 0) {
 		close(fd);
-		lease_condition.notify_all();
+		lease_state->condition.notify_all();
 	}
 }
 
 Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, uint64_t p_acquire_timeout_msec, uint64_t p_lease_timeout_msec) {
+	static constexpr uint64_t MAX_TIMEOUT_MSEC = 60 * 60 * 1000;
 	if (!p_absolute_lock_path.begins_with("/")) {
 		return ERR_INVALID_PARAMETER;
 	}
-	if (p_acquire_timeout_msec > uint64_t(INT64_MAX) || p_lease_timeout_msec == 0 || p_lease_timeout_msec > uint64_t(INT64_MAX)) {
+	if (p_acquire_timeout_msec > MAX_TIMEOUT_MSEC || p_lease_timeout_msec == 0 || p_lease_timeout_msec > MAX_TIMEOUT_MSEC) {
 		return ERR_INVALID_PARAMETER;
 	}
+	const std::chrono::steady_clock::time_point acquire_started_at = std::chrono::steady_clock::now();
+	const std::chrono::milliseconds acquire_duration{ int64_t(p_acquire_timeout_msec) };
+	if (acquire_duration > std::chrono::steady_clock::time_point::max() - acquire_started_at) {
+		return ERR_INVALID_PARAMETER;
+	}
+	const std::chrono::steady_clock::time_point acquire_deadline = acquire_started_at + acquire_duration;
+	const std::shared_ptr<LeaseState> state = lease_state;
 
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		if (acquiring || lock_fd >= 0 || outstanding_source_compiles != 0) {
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->acquiring || state->lock_fd >= 0 || state->outstanding_source_compiles != 0) {
 			return ERR_ALREADY_IN_USE;
 		}
-		acquiring = true;
-		acquisition_cancelled = false;
+		state->acquiring = true;
+		state->acquisition_cancelled = false;
+		state->waiting_for_lock = false;
 	}
 	struct AcquiringReset {
-		std::mutex &mutex;
-		bool &acquiring;
+		std::shared_ptr<LeaseState> state;
 		~AcquiringReset() {
-			std::lock_guard<std::mutex> lock(mutex);
-			acquiring = false;
+			std::lock_guard<std::mutex> lock(state->mutex);
+			state->acquiring = false;
+			state->waiting_for_lock = false;
 		}
-	} acquiring_reset{ mutex, acquiring };
+	} acquiring_reset{ state };
 
-	_join_lease_thread();
+	const Error join_error = _join_lease_thread();
+	if (join_error != OK) {
+		return join_error;
+	}
 
 	const String directory_path = p_absolute_lock_path.get_base_dir();
 	const String file_name = p_absolute_lock_path.get_file();
@@ -183,17 +230,18 @@ Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, 
 		return ERR_INVALID_DATA;
 	}
 
-	const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p_acquire_timeout_msec);
 	Error result = OK;
 	while (true) {
 		{
-			std::lock_guard<std::mutex> lock(mutex);
-			if (acquisition_cancelled) {
+			std::lock_guard<std::mutex> lock(state->mutex);
+			if (state->acquisition_cancelled) {
 				result = ERR_CANT_ACQUIRE_RESOURCE;
 				break;
 			}
 		}
 		if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+			std::lock_guard<std::mutex> lock(state->mutex);
+			state->waiting_for_lock = false;
 			break;
 		}
 
@@ -205,11 +253,18 @@ Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, 
 			result = ERR_CANT_ACQUIRE_RESOURCE;
 			break;
 		}
-		if (std::chrono::steady_clock::now() >= deadline) {
+		{
+			std::lock_guard<std::mutex> lock(state->mutex);
+			state->waiting_for_lock = true;
+		}
+		const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		if (now >= acquire_deadline) {
 			result = ERR_TIMEOUT;
 			break;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		const std::chrono::steady_clock::duration remaining = acquire_deadline - now;
+		const std::chrono::steady_clock::duration retry_delay = std::min(remaining, std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(10)));
+		std::this_thread::sleep_for(retry_delay);
 	}
 
 	if (result != OK) {
@@ -217,7 +272,14 @@ Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, 
 		close(directory_fd);
 		return result;
 	}
-	const std::chrono::steady_clock::time_point absolute_lease_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p_lease_timeout_msec);
+	const std::chrono::steady_clock::time_point lease_started_at = std::chrono::steady_clock::now();
+	const std::chrono::milliseconds lease_duration{ int64_t(p_lease_timeout_msec) };
+	if (lease_duration > std::chrono::steady_clock::time_point::max() - lease_started_at) {
+		close(fd);
+		close(directory_fd);
+		return ERR_INVALID_PARAMETER;
+	}
+	const std::chrono::steady_clock::time_point absolute_lease_deadline = lease_started_at + lease_duration;
 
 	struct stat locked_status;
 	struct stat path_status;
@@ -235,28 +297,31 @@ Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, 
 		return ERR_INVALID_DATA;
 	}
 
+	uint64_t generation = 0;
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		if (acquisition_cancelled) {
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->acquisition_cancelled) {
 			close(fd);
 			return ERR_CANT_ACQUIRE_RESOURCE;
 		}
-		lock_fd = fd;
-		lock_path = p_absolute_lock_path;
-		submission_wave_open = true;
-		lease_timed_out = false;
-		lease_deadline = absolute_lease_deadline;
-		lease_generation++;
+		state->lock_fd = fd;
+		state->lock_path = p_absolute_lock_path;
+		state->submission_wave_open = true;
+		state->lease_timed_out = false;
+		state->deadline = absolute_lease_deadline;
+		generation = ++state->generation;
 	}
 
+	LeaseThreadContext *context = new LeaseThreadContext{ state, generation };
 	pthread_t thread = {};
-	const int create_error = pthread_create(&thread, nullptr, _lease_thread_main, this);
+	const int create_error = pthread_create(&thread, nullptr, _lease_thread_main, context);
 	if (create_error != 0) {
+		delete context;
 		force_release();
 		return ERR_CANT_CREATE;
 	}
 	{
-		std::lock_guard<std::mutex> lock(mutex);
+		std::lock_guard<std::mutex> lock(state->mutex);
 		lease_thread = thread;
 		lease_thread_started = true;
 	}
@@ -266,57 +331,62 @@ Error MacOSGPUOffscreenStartupGate::acquire(const String &p_absolute_lock_path, 
 void MacOSGPUOffscreenStartupGate::close_submission_wave() {
 	int fd = -1;
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		submission_wave_open = false;
-		fd = _detach_lock_if_drained_locked();
+		std::lock_guard<std::mutex> lock(lease_state->mutex);
+		lease_state->submission_wave_open = false;
+		fd = _detach_lock_if_drained_locked(lease_state);
 	}
 	if (fd >= 0) {
 		close(fd);
-		lease_condition.notify_all();
+		lease_state->condition.notify_all();
 	}
 }
 
 void MacOSGPUOffscreenStartupGate::force_release() {
 	int fd = -1;
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		if (acquiring) {
-			acquisition_cancelled = true;
+		std::lock_guard<std::mutex> lock(lease_state->mutex);
+		if (lease_state->acquiring) {
+			lease_state->acquisition_cancelled = true;
 		}
-		submission_wave_open = false;
-		fd = lock_fd;
-		lock_fd = -1;
-		lock_path = String();
+		lease_state->submission_wave_open = false;
+		fd = lease_state->lock_fd;
+		lease_state->lock_fd = -1;
+		lease_state->lock_path = String();
 	}
 	if (fd >= 0) {
 		close(fd);
 	}
-	lease_condition.notify_all();
+	lease_state->condition.notify_all();
 }
 
 bool MacOSGPUOffscreenStartupGate::is_lock_held() const {
-	std::lock_guard<std::mutex> lock(mutex);
-	return lock_fd >= 0;
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->lock_fd >= 0;
 }
 
 bool MacOSGPUOffscreenStartupGate::is_submission_wave_open() const {
-	std::lock_guard<std::mutex> lock(mutex);
-	return submission_wave_open;
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->submission_wave_open;
+}
+
+bool MacOSGPUOffscreenStartupGate::is_waiting_for_lock() const {
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->waiting_for_lock;
 }
 
 bool MacOSGPUOffscreenStartupGate::did_lease_timeout() const {
-	std::lock_guard<std::mutex> lock(mutex);
-	return lease_timed_out;
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->lease_timed_out;
 }
 
 uint32_t MacOSGPUOffscreenStartupGate::get_outstanding_source_compile_count() const {
-	std::lock_guard<std::mutex> lock(mutex);
-	return outstanding_source_compiles;
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->outstanding_source_compiles;
 }
 
 String MacOSGPUOffscreenStartupGate::get_lock_path() const {
-	std::lock_guard<std::mutex> lock(mutex);
-	return lock_path;
+	std::lock_guard<std::mutex> lock(lease_state->mutex);
+	return lease_state->lock_path;
 }
 
 void MacOSGPUOffscreenStartupGate::publish_active_wave(const std::shared_ptr<MacOSGPUOffscreenStartupGate> &p_gate) {
@@ -339,5 +409,8 @@ void MacOSGPUOffscreenStartupGate::clear_active_wave(const std::shared_ptr<MacOS
 
 MacOSGPUOffscreenStartupGate::~MacOSGPUOffscreenStartupGate() {
 	force_release();
-	_join_lease_thread();
+	const Error join_error = _join_lease_thread();
+	if (join_error != OK) {
+		ERR_PRINT("Failed to join the macOS GPU offscreen startup gate lease thread during destruction.");
+	}
 }
