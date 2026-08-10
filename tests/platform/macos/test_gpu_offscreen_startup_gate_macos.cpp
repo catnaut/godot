@@ -28,6 +28,7 @@
 /**************************************************************************/
 
 #include "tests/test_macros.h"
+#include "tests/test_utils.h"
 
 TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 

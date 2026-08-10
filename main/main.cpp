@@ -49,6 +49,7 @@
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/object/class_db.h"
+#include "core/object/callable_mp.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
@@ -1607,7 +1608,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				N = N->next();
 				const int64_t timeout_seconds = timeout_argument.to_int();
 				if (!timeout_argument.is_valid_int() || timeout_seconds < 1 || timeout_seconds > MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS) {
-					OS::get_singleton()->printerr(vformat("Invalid GPU offscreen startup gate timeout '%s'; expected an integer from 1 to %d seconds, aborting.\n", timeout_argument, MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS));
+					OS::get_singleton()->printerr("Invalid GPU offscreen startup gate timeout '%s'; expected an integer from 1 to %d seconds, aborting.\n", timeout_argument.utf8().get_data(), int(MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS));
 					goto error;
 				}
 				macos_gpu_offscreen_startup_gate_timeout_msec = uint64_t(timeout_seconds) * 1000;
