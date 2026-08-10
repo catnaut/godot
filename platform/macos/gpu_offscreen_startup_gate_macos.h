@@ -31,25 +31,28 @@
 #pragma once
 
 #include "core/error/error_list.h"
-#include "core/os/thread.h"
 #include "core/string/ustring.h"
 #include "drivers/metal/metal_shader_compile_startup_wave.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 
 class MacOSGPUOffscreenStartupGate final : public MetalShaderCompileStartupWave {
 	mutable std::mutex mutex;
 	std::condition_variable lease_condition;
-	Thread lease_thread;
+	pthread_t lease_thread = {};
+	std::chrono::steady_clock::time_point lease_deadline;
 	int lock_fd = -1;
 	uint32_t outstanding_source_compiles = 0;
 	uint64_t lease_generation = 0;
-	uint64_t lease_timeout_msec = 0;
 	bool submission_wave_open = false;
 	bool acquiring = false;
+	bool acquisition_cancelled = false;
+	bool lease_thread_started = false;
 	bool lease_timed_out = false;
 	String lock_path;
 
@@ -58,7 +61,7 @@ class MacOSGPUOffscreenStartupGate final : public MetalShaderCompileStartupWave 
 
 	int _detach_lock_if_drained_locked();
 	void _wait_for_lease_timeout();
-	static void _lease_thread_main(void *p_userdata);
+	static void *_lease_thread_main(void *p_userdata);
 	void _join_lease_thread();
 	bool _source_compile_started() override;
 	void _source_compile_completed() override;
