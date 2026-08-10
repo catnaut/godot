@@ -829,6 +829,7 @@ public:
 #pragma mark - Shader Types
 
 class MDLibrary; // Forward declaration for C++ code
+class MetalShaderCompileStartupWave;
 struct ShaderCacheEntry; // Forward declaration for C++ code
 
 enum class ShaderLoadStrategy {
@@ -868,7 +869,8 @@ public:
 			MTL::Device *p_device,
 			NS::String *p_source,
 			MTL::CompileOptions *p_options,
-			ShaderLoadStrategy p_strategy);
+			ShaderLoadStrategy p_strategy,
+			const std::shared_ptr<MetalShaderCompileStartupWave> &p_startup_wave = nullptr);
 
 	static std::shared_ptr<MDLibrary> create(ShaderCacheEntry *p_entry,
 			MTL::Device *p_device,

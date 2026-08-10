@@ -1181,7 +1181,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 #else
 			options->setFastMathEnabled(true);
 #endif
-			library = MDLibrary::create(cd, device, source.get(), options.get(), _shader_load_strategy);
+			library = MDLibrary::create(cd, device, source.get(), options.get(), _shader_load_strategy, _shader_compile_startup_wave);
 		}
 
 		_shader_cache[shader_data.hash] = cd;
@@ -2776,6 +2776,7 @@ size_t RenderingDeviceDriverMetal::get_texel_buffer_alignment_for_format(MTL::Pi
 RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMetal *p_context_driver) :
 		context_driver(p_context_driver) {
 	DEV_ASSERT(p_context_driver != nullptr);
+	_shader_compile_startup_wave = p_context_driver->get_shader_compile_startup_wave();
 	if (String res = OS::get_singleton()->get_environment("GODOT_MTL_ARCHIVE_FAIL_ON_MISS"); res == "1") {
 		archive_fail_on_miss = true;
 	}

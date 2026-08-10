@@ -47,6 +47,7 @@ class RenderingShaderContainerFormatMetal;
 #endif
 
 class RenderingContextDriverMetal;
+class MetalShaderCompileStartupWave;
 
 namespace MTL3 {
 class MDCommandBuffer;
@@ -68,6 +69,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 
 protected:
 	RenderingContextDriverMetal *context_driver = nullptr;
+	std::shared_ptr<MetalShaderCompileStartupWave> _shader_compile_startup_wave;
 	RenderingContextDriver::Device context_device;
 	MTL::Device *device = nullptr;
 

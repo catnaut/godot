@@ -31,6 +31,7 @@
 #include "metal_objects_shared.h"
 
 #include "drivers/metal/metal_runtime_diagnostics.h"
+#include "drivers/metal/metal_shader_compile_startup_wave.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 
 #include <os/signpost.h>
@@ -772,7 +773,8 @@ public:
 	MDImmediateLibrary(ShaderCacheEntry *p_entry,
 			MTL::Device *p_device,
 			NS::String *p_source,
-			MTL::CompileOptions *p_options);
+			MTL::CompileOptions *p_options,
+			const std::shared_ptr<MetalShaderCompileStartupWave> &p_startup_wave);
 	~MDImmediateLibrary() override;
 
 	MTL::Library *get_library() override;
@@ -782,7 +784,8 @@ public:
 MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 		MTL::Device *p_device,
 		NS::String *p_source,
-		MTL::CompileOptions *p_options) :
+		MTL::CompileOptions *p_options,
+		const std::shared_ptr<MetalShaderCompileStartupWave> &p_startup_wave) :
 		MDLibrary(p_entry
 #ifdef DEV_ENABLED
 				,
@@ -794,9 +797,13 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 			"shader_name=%{public}s stage=%{public}s hash=%X",
 			p_entry->name.get_data(), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_sha());
 	const uint64_t diagnostics_start = MetalRuntimeDiagnostics::timed_operation_begin();
+	std::shared_ptr<MetalShaderCompileStartupWave::Operation> startup_operation;
+	if (p_startup_wave != nullptr) {
+		startup_operation = p_startup_wave->begin_source_compile();
+	}
 
 	// Use Metal's async compilation API with std::function callback.
-	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry, diagnostics_start](MTL::Library *library, NS::Error *error) {
+	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry, diagnostics_start, startup_operation](MTL::Library *library, NS::Error *error) {
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
 		MetalRuntimeDiagnostics::timed_operation_end(MetalRuntimeDiagnostics::TIMED_SHADER_LIBRARY_SOURCE_COMPILE, diagnostics_start);
 		if (library) {
@@ -807,9 +814,14 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 			ERR_PRINT(vformat(U"Error compiling shader %s: %s", p_entry->name.get_data(), error->localizedDescription()->utf8String()));
 		}
 
-		std::lock_guard<std::mutex> lock(_cv_mutex);
-		_complete = true;
-		_cv.notify_all();
+		{
+			std::lock_guard<std::mutex> lock(_cv_mutex);
+			_complete = true;
+			_cv.notify_all();
+		}
+		if (startup_operation != nullptr) {
+			startup_operation->finish();
+		}
 	});
 }
 
@@ -883,13 +895,14 @@ std::shared_ptr<MDLibrary> MDLibrary::create(ShaderCacheEntry *p_entry,
 		MTL::Device *p_device,
 		NS::String *p_source,
 		MTL::CompileOptions *p_options,
-		ShaderLoadStrategy p_strategy) {
+		ShaderLoadStrategy p_strategy,
+		const std::shared_ptr<MetalShaderCompileStartupWave> &p_startup_wave) {
 	std::shared_ptr<MDLibrary> lib;
 	switch (p_strategy) {
 		case ShaderLoadStrategy::IMMEDIATE:
 			[[fallthrough]];
 		default:
-			lib = std::make_shared<MDImmediateLibrary>(p_entry, p_device, p_source, p_options);
+			lib = std::make_shared<MDImmediateLibrary>(p_entry, p_device, p_source, p_options, p_startup_wave);
 			break;
 		case ShaderLoadStrategy::LAZY:
 			lib = std::make_shared<MDLazyLibrary>(p_entry, p_device, p_source, p_options);

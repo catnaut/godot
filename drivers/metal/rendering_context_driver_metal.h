@@ -38,11 +38,14 @@
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
-#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
 #include <memory>
+
+#if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
 #include <utility>
 class MetalPrePresentCapture;
 #endif
+
+class MetalShaderCompileStartupWave;
 
 namespace MTL3 {
 class MDCommandBuffer;
@@ -50,6 +53,7 @@ class MDCommandBuffer;
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingContextDriverMetal : public RenderingContextDriver {
 	bool capture_available = false;
+	std::shared_ptr<MetalShaderCompileStartupWave> shader_compile_startup_wave;
 #if defined(DEV_ENABLED) && defined(MACOS_ENABLED)
 	std::shared_ptr<MetalPrePresentCapture> pre_present_capture;
 #endif
@@ -61,6 +65,9 @@ protected:
 	void _window_create_diagnostic_event() final override;
 
 public:
+	void set_shader_compile_startup_wave(const std::shared_ptr<MetalShaderCompileStartupWave> &p_startup_wave) { shader_compile_startup_wave = p_startup_wave; }
+	const std::shared_ptr<MetalShaderCompileStartupWave> &get_shader_compile_startup_wave() const { return shader_compile_startup_wave; }
+
 	Error initialize() final override;
 	const Device &device_get(uint32_t p_device_index) const final override;
 	uint32_t device_get_count() const final override;
