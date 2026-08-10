@@ -45,6 +45,13 @@ N=12/N=16 tail decision, and the final strict four-process gate, is in
 [machine-readable companion](PERFORMANCE_AB_2402F00.json). The original
 baseline files remain unchanged.
 
+The follow-up launch-admission experiment, its active-load guard stop, the
+negative 100 ms fixed-stagger result, and the designed-but-not-run fail-closed
+first-frame gate are documented in
+[LAUNCH_STAGGER_EXPERIMENT_2402F00.md](LAUNCH_STAGGER_EXPERIMENT_2402F00.md)
+with its
+[machine-readable companion](LAUNCH_STAGGER_EXPERIMENT_2402F00.json).
+
 Example capacity run:
 
 ```sh

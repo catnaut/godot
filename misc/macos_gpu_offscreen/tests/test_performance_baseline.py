@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -27,6 +29,98 @@ class PerformanceBaselineTest(unittest.TestCase):
         self.assertEqual(baseline.percent_change(2.0, 1.5), -25.0)
         self.assertEqual(baseline.percent_change(2.0, 2.5), 25.0)
         self.assertIsNone(baseline.percent_change(0.0, 1.0))
+
+    def test_launch_target_preserves_minimum_actual_spacing(self) -> None:
+        batch_started = 100.0
+        self.assertEqual(
+            baseline.launch_target_monotonic(batch_started, None, 250.0),
+            batch_started,
+        )
+        self.assertAlmostEqual(
+            baseline.launch_target_monotonic(batch_started, 100.137, 250.0),
+            100.387,
+        )
+        self.assertAlmostEqual(
+            baseline.launch_target_monotonic(batch_started, 100.137, 0.0),
+            100.137,
+        )
+
+    def test_launch_controls_default_to_existing_immediate_behavior(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "run_performance_baseline.py",
+                "--godot",
+                "godot",
+                "--output-dir",
+                "out",
+                "--timeout",
+                "10",
+            ],
+        ):
+            args = baseline.parse_args()
+        self.assertEqual(args.launch_stagger_ms, 0.0)
+        self.assertEqual(args.launch_gate, "none")
+
+    def test_first_frame_launch_gate_is_fail_closed(self) -> None:
+        running = SimpleNamespace(poll=lambda: None)
+        predecessor = SimpleNamespace(
+            case_id="p01", first_frame_record=None, process=running
+        )
+        self.assertEqual(
+            baseline.launch_gate_state(predecessor, "none", 1.0, 2.0),
+            ("ready", ""),
+        )
+        self.assertEqual(
+            baseline.launch_gate_state(predecessor, "first-frame", 1.0, 2.0),
+            ("waiting", ""),
+        )
+        status, failure = baseline.launch_gate_state(
+            predecessor, "first-frame", 2.0, 2.0
+        )
+        self.assertEqual(status, "failed")
+        self.assertIn("before timeout", failure)
+
+        predecessor.first_frame_record = {
+            "schema": baseline.FIRST_FRAME_MARKER_SCHEMA
+        }
+        self.assertEqual(
+            baseline.launch_gate_state(predecessor, "first-frame", 2.0, 2.0),
+            ("ready", ""),
+        )
+
+        predecessor.first_frame_record = {"schema": "wrong"}
+        predecessor.process = SimpleNamespace(poll=lambda: 0)
+        status, failure = baseline.launch_gate_state(
+            predecessor, "first-frame", 1.0, 2.0
+        )
+        self.assertEqual(status, "failed")
+        self.assertIn("exited before a valid", failure)
+
+    def test_active_load_guard_stops_launched_processes(self) -> None:
+        args = SimpleNamespace(
+            max_batch_footprint_fraction=0.7,
+            max_load_per_logical_cpu=1.5,
+        )
+        state = baseline.new_monitor_state(args)
+        case = SimpleNamespace(
+            marker_path=Path("unused"),
+            first_frame_record=None,
+            ended_monotonic=None,
+            process=SimpleNamespace(pid=123, poll=lambda: None),
+            observe_marker=lambda _now: None,
+            add_sample=lambda _sample, _now: None,
+        )
+        metrics = SimpleNamespace(sample=lambda _pid: None)
+        with mock.patch.object(
+            baseline.os,
+            "getloadavg",
+            return_value=(state["hard_load_average_1m_limit"] + 0.5, 0.0, 0.0),
+        ):
+            all_done = baseline.sample_monitor_state([case], args, metrics, state)
+        self.assertFalse(all_done)
+        self.assertIn("active-batch 1m load", state["safety_failure"])
 
     def test_prepare_project_seeds_valid_empty_global_class_cache(self) -> None:
         source = SCRIPT_DIR / "fixtures" / "gpu_validation"

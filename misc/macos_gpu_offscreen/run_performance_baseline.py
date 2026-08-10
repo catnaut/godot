@@ -205,6 +205,11 @@ class RunningCase:
     started_monotonic: float
     started_wall_ns: int
     marker_path: Path
+    launch_sequence_index: int = 0
+    launch_gate_predecessor_case_id: str | None = None
+    launch_gate_wait_seconds: float = 0.0
+    scheduled_launch_offset_seconds: float = 0.0
+    actual_launch_offset_seconds: float = 0.0
     launch_error: str = ""
     ended_monotonic: float | None = None
     timed_out: bool = False
@@ -307,6 +312,30 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--sample-interval-ms", type=int, default=100)
+    parser.add_argument(
+        "--launch-stagger-ms",
+        type=float,
+        default=0.0,
+        help=(
+            "Minimum target interval between successive process launches. "
+            "Zero preserves immediate launch behavior."
+        ),
+    )
+    parser.add_argument(
+        "--launch-gate",
+        choices=("none", "first-frame"),
+        default="none",
+        help=(
+            "Optionally hold each launch until the preceding process emits a valid "
+            "fixture first-frame marker."
+        ),
+    )
+    parser.add_argument(
+        "--launch-gate-timeout",
+        type=float,
+        default=30.0,
+        help="Fail closed if a launch gate does not open within this many seconds.",
+    )
     parser.add_argument("--cooldown-seconds", type=float, default=2.0)
     parser.add_argument("--cooldown-timeout", type=float, default=60.0)
     parser.add_argument("--max-load-per-logical-cpu", type=float, default=1.5)
@@ -349,6 +378,16 @@ def parse_args() -> argparse.Namespace:
         parser.error("timeouts must be positive and cooldown must be nonnegative")
     if not 10 <= args.sample_interval_ms <= 1000:
         parser.error("--sample-interval-ms must be in [10, 1000]")
+    if args.launch_stagger_ms < 0:
+        parser.error("--launch-stagger-ms cannot be negative")
+    if args.launch_stagger_ms / 1000.0 >= args.timeout:
+        parser.error("--launch-stagger-ms must be shorter than --timeout")
+    if args.launch_gate_timeout <= 0:
+        parser.error("--launch-gate-timeout must be positive")
+    if args.launch_gate != "none" and args.launch_gate_timeout > args.timeout:
+        parser.error(
+            "--launch-gate-timeout must be no greater than --timeout when a gate is enabled"
+        )
     if args.max_load_per_logical_cpu <= 0:
         parser.error("--max-load-per-logical-cpu must be positive")
     if args.min_available_memory_gib < 0:
@@ -555,50 +594,141 @@ def start_case(
     )
 
 
+def launch_target_monotonic(
+    batch_started_monotonic: float,
+    previous_launch_monotonic: float | None,
+    launch_stagger_ms: float,
+) -> float:
+    """Return the next target while preserving a minimum actual launch interval."""
+
+    return (
+        batch_started_monotonic
+        if previous_launch_monotonic is None
+        else previous_launch_monotonic + launch_stagger_ms / 1000.0
+    )
+
+
+def launch_gate_state(
+    predecessor: RunningCase | None,
+    mode: str,
+    now_monotonic: float,
+    deadline_monotonic: float | None,
+) -> tuple[str, str]:
+    """Return ready/waiting/failed without ever opening an invalid marker gate."""
+
+    if mode == "none" or predecessor is None:
+        return "ready", ""
+    marker = predecessor.first_frame_record
+    if isinstance(marker, dict) and marker.get("schema") == FIRST_FRAME_MARKER_SCHEMA:
+        return "ready", ""
+    if predecessor.process.poll() is not None:
+        return (
+            "failed",
+            f"launch gate predecessor {predecessor.case_id} exited before a valid "
+            "first-frame marker",
+        )
+    if deadline_monotonic is not None and now_monotonic >= deadline_monotonic:
+        return (
+            "failed",
+            f"launch gate predecessor {predecessor.case_id} did not emit a valid "
+            "first-frame marker before timeout",
+        )
+    return "waiting", ""
+
+
+def new_monitor_state(args: argparse.Namespace) -> dict[str, Any]:
+    total_memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return {
+        "sample_cycles": 0,
+        "peak_batch_current_physical_footprint_bytes": 0,
+        "peak_batch_observed_rss_bytes": 0,
+        "hard_footprint_limit_bytes": int(
+            total_memory * args.max_batch_footprint_fraction
+        ),
+        "peak_load_average_1m": 0.0,
+        "hard_load_average_1m_limit": (
+            (os.cpu_count() or 1) * args.max_load_per_logical_cpu
+        ),
+        "safety_failure": "",
+    }
+
+
+def sample_monitor_state(
+    cases: list[RunningCase],
+    args: argparse.Namespace,
+    metrics: MacProcessMetrics,
+    state: dict[str, Any],
+) -> bool:
+    """Sample launched cases once and return whether every case has exited."""
+
+    now = time.monotonic()
+    all_done = True
+    current_footprint = 0
+    current_rss = 0
+    for case in cases:
+        case.observe_marker(now)
+        sample = metrics.sample(case.process.pid)
+        if sample is not None:
+            case.add_sample(sample, now)
+            current_footprint += sample["physical_footprint_bytes"]
+            current_rss += sample["rss_bytes"]
+        return_code = case.process.poll()
+        if return_code is None:
+            all_done = False
+        elif case.ended_monotonic is None:
+            case.ended_monotonic = now
+    state["sample_cycles"] += 1
+    state["peak_batch_current_physical_footprint_bytes"] = max(
+        state["peak_batch_current_physical_footprint_bytes"], current_footprint
+    )
+    state["peak_batch_observed_rss_bytes"] = max(
+        state["peak_batch_observed_rss_bytes"], current_rss
+    )
+    load_average_1m = os.getloadavg()[0]
+    state["peak_load_average_1m"] = max(
+        state["peak_load_average_1m"], load_average_1m
+    )
+    if (
+        not state["safety_failure"]
+        and current_footprint > state["hard_footprint_limit_bytes"]
+    ):
+        state["safety_failure"] = (
+            f"batch physical footprint {current_footprint / 1024**3:.2f} GiB "
+            f"exceeded {state['hard_footprint_limit_bytes'] / 1024**3:.2f} GiB "
+            "hard limit"
+        )
+    if (
+        not state["safety_failure"]
+        and load_average_1m > state["hard_load_average_1m_limit"]
+    ):
+        state["safety_failure"] = (
+            f"active-batch 1m load {load_average_1m:.2f} exceeded "
+            f"{state['hard_load_average_1m_limit']:.2f} hard limit"
+        )
+    return all_done
+
+
 def monitor_batch(
-    cases: list[RunningCase], args: argparse.Namespace, metrics: MacProcessMetrics
+    cases: list[RunningCase],
+    args: argparse.Namespace,
+    metrics: MacProcessMetrics,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     interval = args.sample_interval_ms / 1000.0
     deadline = max(case.started_monotonic for case in cases) + args.timeout
-    total_memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    footprint_limit = int(total_memory * args.max_batch_footprint_fraction)
-    peak_batch_current_footprint = 0
-    peak_batch_observed_rss = 0
-    sample_cycles = 0
-    safety_failure = ""
+    monitor_state = state if state is not None else new_monitor_state(args)
     while True:
-        now = time.monotonic()
-        all_done = True
-        current_footprint = 0
-        current_rss = 0
-        for case in cases:
-            case.observe_marker(now)
-            sample = metrics.sample(case.process.pid)
-            if sample is not None:
-                case.add_sample(sample, now)
-                current_footprint += sample["physical_footprint_bytes"]
-                current_rss += sample["rss_bytes"]
-            return_code = case.process.poll()
-            if return_code is None:
-                all_done = False
-            elif case.ended_monotonic is None:
-                case.ended_monotonic = now
-        sample_cycles += 1
-        peak_batch_current_footprint = max(
-            peak_batch_current_footprint, current_footprint
-        )
-        peak_batch_observed_rss = max(peak_batch_observed_rss, current_rss)
-        if current_footprint > footprint_limit:
-            safety_failure = (
-                f"batch physical footprint {current_footprint / 1024**3:.2f} GiB "
-                f"exceeded {footprint_limit / 1024**3:.2f} GiB hard limit"
-            )
+        all_done = sample_monitor_state(cases, args, metrics, monitor_state)
+        if monitor_state["safety_failure"]:
             terminate_cases(cases)
             break
         if all_done:
             break
+        now = time.monotonic()
         if now >= deadline:
-            safety_failure = f"batch exceeded {args.timeout:.3f}s hard timeout"
+            monitor_state["safety_failure"] = (
+                f"batch exceeded {args.timeout:.3f}s hard timeout"
+            )
             for case in cases:
                 if case.process.poll() is None:
                     case.timed_out = True
@@ -612,12 +742,20 @@ def monitor_batch(
             case.ended_monotonic = ended
         case.process.poll()
     return {
-        "sample_cycles": sample_cycles,
+        "sample_cycles": monitor_state["sample_cycles"],
         "sample_interval_ms": args.sample_interval_ms,
-        "peak_batch_current_physical_footprint_bytes": peak_batch_current_footprint,
-        "peak_batch_observed_rss_bytes": peak_batch_observed_rss,
-        "hard_footprint_limit_bytes": footprint_limit,
-        "safety_failure": safety_failure,
+        "peak_batch_current_physical_footprint_bytes": monitor_state[
+            "peak_batch_current_physical_footprint_bytes"
+        ],
+        "peak_batch_observed_rss_bytes": monitor_state[
+            "peak_batch_observed_rss_bytes"
+        ],
+        "hard_footprint_limit_bytes": monitor_state["hard_footprint_limit_bytes"],
+        "peak_load_average_1m": round(monitor_state["peak_load_average_1m"], 6),
+        "hard_load_average_1m_limit": monitor_state[
+            "hard_load_average_1m_limit"
+        ],
+        "safety_failure": monitor_state["safety_failure"],
     }
 
 
@@ -709,6 +847,19 @@ def case_result(case: RunningCase, logical_cpu_count: int) -> dict[str, Any]:
             "stderr_tail": tail_bytes(stderr_bytes),
         },
         "timing": {
+            "launch_sequence_index": case.launch_sequence_index,
+            "launch_gate_predecessor_case_id": (
+                case.launch_gate_predecessor_case_id
+            ),
+            "launch_gate_wait_seconds": round(case.launch_gate_wait_seconds, 6),
+            "scheduled_launch_offset_seconds": round(
+                case.scheduled_launch_offset_seconds, 6
+            ),
+            "actual_launch_offset_seconds": round(
+                case.actual_launch_offset_seconds, 6
+            ),
+            "actual_launch_monotonic_seconds": round(case.started_monotonic, 9),
+            "actual_launch_wall_time_ns": case.started_wall_ns,
             "wall_seconds": round(wall_seconds, 6),
             "startup_to_first_fixture_frame_seconds": (
                 round(startup_mtime, 6) if startup_mtime is not None else None
@@ -828,6 +979,27 @@ def summarize_cases(cases: list[dict[str, Any]], duration_seconds: float) -> dic
             (case["resources"]["fd_count_peak_observed"] for case in cases),
             default=None,
         ),
+        "cpu_peak_sample_percent_one_core_max": max(
+            (
+                case["resources"]["cpu_peak_sample_percent_one_core_100"]
+                for case in cases
+            ),
+            default=None,
+        ),
+        "disk_read_bytes_median": median_field(
+            cases, "resources", "disk_read_bytes_last_observed"
+        ),
+        "disk_read_bytes_sum": sum(
+            int(case["resources"].get("disk_read_bytes_last_observed") or 0)
+            for case in cases
+        ),
+        "disk_write_bytes_median": median_field(
+            cases, "resources", "disk_write_bytes_last_observed"
+        ),
+        "disk_write_bytes_sum": sum(
+            int(case["resources"].get("disk_write_bytes_last_observed") or 0)
+            for case in cases
+        ),
     }
 
 
@@ -863,18 +1035,80 @@ def run_batch(
     cache_before = snapshot_cache_roots(projects)
     launch_started = time.monotonic()
     cases: list[RunningCase] = []
+    monitor_state = new_monitor_state(args)
+    launch_aborted = False
     ACTIVE_CASES = cases
     try:
         for index, project in enumerate(projects, 1):
-            cases.append(
-                start_case(
-                    godot,
-                    project,
-                    batch_dir / f"process_{index:02d}",
-                    f"{cache_mode}_n{level:02d}_{stage}_r{round_index:02d}_p{index:02d}",
-                    args.extra_godot_arg,
-                )
+            predecessor = cases[-1] if cases else None
+            scheduled_launch = launch_target_monotonic(
+                launch_started,
+                predecessor.started_monotonic if predecessor else None,
+                args.launch_stagger_ms,
             )
+            gate_wait_started = time.monotonic()
+            gate_deadline = (
+                predecessor.started_monotonic + args.launch_gate_timeout
+                if predecessor is not None and args.launch_gate == "first-frame"
+                else None
+            )
+            while True:
+                if predecessor is not None and (
+                    args.launch_stagger_ms > 0 or args.launch_gate != "none"
+                ):
+                    sample_monitor_state(cases, args, metrics, monitor_state)
+                    if monitor_state["safety_failure"]:
+                        launch_aborted = True
+                        break
+                now = time.monotonic()
+                gate_status, gate_failure = launch_gate_state(
+                    predecessor, args.launch_gate, now, gate_deadline
+                )
+                if gate_status == "failed":
+                    monitor_state["safety_failure"] = gate_failure
+                    launch_aborted = True
+                    break
+                stagger_remaining = max(0.0, scheduled_launch - now)
+                if gate_status == "ready" and stagger_remaining <= 0:
+                    break
+                sleep_seconds = args.sample_interval_ms / 1000.0
+                if stagger_remaining > 0:
+                    sleep_seconds = min(sleep_seconds, stagger_remaining)
+                if gate_deadline is not None:
+                    sleep_seconds = min(
+                        sleep_seconds, max(0.001, gate_deadline - now)
+                    )
+                time.sleep(max(0.001, sleep_seconds))
+            if launch_aborted:
+                break
+            case = start_case(
+                godot,
+                project,
+                batch_dir / f"process_{index:02d}",
+                f"{cache_mode}_n{level:02d}_{stage}_r{round_index:02d}_p{index:02d}",
+                args.extra_godot_arg,
+            )
+            case.launch_sequence_index = index
+            case.launch_gate_predecessor_case_id = (
+                predecessor.case_id if predecessor is not None else None
+            )
+            case.launch_gate_wait_seconds = (
+                max(0.0, case.started_monotonic - gate_wait_started)
+                if predecessor is not None and args.launch_gate == "first-frame"
+                else 0.0
+            )
+            case.scheduled_launch_offset_seconds = max(
+                0.0, scheduled_launch - launch_started
+            )
+            case.actual_launch_offset_seconds = max(
+                0.0, case.started_monotonic - launch_started
+            )
+            cases.append(case)
+            if args.launch_stagger_ms > 0 or args.launch_gate != "none":
+                sample_monitor_state(cases, args, metrics, monitor_state)
+                if monitor_state["safety_failure"]:
+                    launch_aborted = True
+                    break
     except (OSError, subprocess.SubprocessError) as error:
         terminate_cases(cases)
         ACTIVE_CASES = []
@@ -890,7 +1124,9 @@ def run_batch(
             "cases": [],
         }
     launch_finished = time.monotonic()
-    monitor = monitor_batch(cases, args, metrics)
+    if launch_aborted:
+        terminate_cases(cases)
+    monitor = monitor_batch(cases, args, metrics, monitor_state)
     ACTIVE_CASES = []
     batch_ended = time.monotonic()
     for case in cases:
@@ -906,6 +1142,10 @@ def run_batch(
     ]
     if monitor["safety_failure"]:
         failures.append(monitor["safety_failure"])
+    if len(cases) != len(projects):
+        failures.append(
+            f"launch stopped after {len(cases)} of {len(projects)} target processes"
+        )
     hashes = sorted(
         {
             case["final_rgba8_sha256"]
@@ -916,16 +1156,48 @@ def run_batch(
     if len(hashes) != 1:
         failures.append(f"final output hashes differ within batch: {hashes}")
     duration = batch_ended - launch_started
+    launch_monotonic = [case.started_monotonic for case in cases]
+    actual_intervals = [
+        current - previous
+        for previous, current in zip(launch_monotonic, launch_monotonic[1:])
+    ]
     return {
         "cache_mode": cache_mode,
         "level": level,
-        "actual_process_count": len(projects),
+        "target_process_count": len(projects),
+        "actual_process_count": len(cases),
         "stage": stage,
         "round": round_index,
         "passed": not failures,
         "failures": failures,
         "capacity": capacity,
         "launch_spread_seconds": round(launch_finished - launch_started, 6),
+        "launch_timing": {
+            "configured_launch_stagger_ms": args.launch_stagger_ms,
+            "configured_launch_gate": args.launch_gate,
+            "configured_launch_gate_timeout_seconds": args.launch_gate_timeout,
+            "batch_launch_started_monotonic_seconds": round(launch_started, 9),
+            "actual_launch_wall_time_ns": [
+                case.started_wall_ns for case in cases
+            ],
+            "scheduled_launch_offsets_seconds": [
+                round(case.scheduled_launch_offset_seconds, 6) for case in cases
+            ],
+            "actual_launch_offsets_seconds": [
+                round(case.actual_launch_offset_seconds, 6) for case in cases
+            ],
+            "launch_gate_wait_seconds": [
+                round(case.launch_gate_wait_seconds, 6) for case in cases
+            ],
+            "actual_interlaunch_intervals_seconds": [
+                round(interval, 6) for interval in actual_intervals
+            ],
+            "actual_launch_span_seconds": round(
+                launch_monotonic[-1] - launch_monotonic[0], 6
+            )
+            if launch_monotonic
+            else 0.0,
+        },
         "duration_seconds": round(duration, 6),
         "monitor": monitor,
         "summary": summarize_cases(case_results, duration),
@@ -1006,6 +1278,9 @@ def write_checkpoint(
         "levels": args.level_values,
         "cache_modes": args.cache_mode_values,
         "cache_seed_strategy": args.cache_seed_strategy,
+        "launch_stagger_ms": args.launch_stagger_ms,
+        "launch_gate": args.launch_gate,
+        "launch_gate_timeout_seconds": args.launch_gate_timeout,
         "completed_batch_count": len(batches),
         "updated_at": time.time(),
         "batches": batches,
@@ -1200,6 +1475,16 @@ def render_markdown(result: dict[str, Any]) -> str:
             "Wall and marker-observation times are quantized by that interval; the primary "
             "first-frame time uses the marker file's nanosecond mtime.",
             "",
+            f"Configured inter-process launch stagger is "
+            f"{result['configuration']['launch_stagger_ms']:.3f} ms. Each batch records "
+            "the scheduled offsets, actual monotonic offsets, wall-clock nanosecond launch "
+            "timestamps, and actual adjacent-launch intervals.",
+            "",
+            f"Configured launch gate is `{result['configuration']['launch_gate']}` with a "
+            f"{result['configuration']['launch_gate_timeout_seconds']:.3f}-second timeout. "
+            "The optional first-frame gate fails closed on an invalid/missing marker, "
+            "predecessor exit, or timeout.",
+            "",
             "RSS, thread count, and file-descriptor count come from `proc_pidinfo`. Current "
             "and lifetime-maximum physical footprint plus CPU time come from "
             "`proc_pid_rusage(RUSAGE_INFO_V4)`. Both are public macOS libproc APIs.",
@@ -1299,7 +1584,12 @@ def main() -> int:
             "passed": False,
             "failures": configuration_failures,
             "source": {"revision": "unknown", "binary_sha256": "unknown"},
-            "configuration": {"sample_interval_ms": args.sample_interval_ms},
+            "configuration": {
+                "sample_interval_ms": args.sample_interval_ms,
+                "launch_stagger_ms": args.launch_stagger_ms,
+                "launch_gate": args.launch_gate,
+                "launch_gate_timeout_seconds": args.launch_gate_timeout,
+            },
             "batches": [],
         }
         emit_result(result, json_output, markdown_output)
@@ -1493,6 +1783,9 @@ def main() -> int:
             "cache_modes": args.cache_mode_values,
             "timeout_seconds": args.timeout,
             "sample_interval_ms": args.sample_interval_ms,
+            "launch_stagger_ms": args.launch_stagger_ms,
+            "launch_gate": args.launch_gate,
+            "launch_gate_timeout_seconds": args.launch_gate_timeout,
             "cooldown_seconds": args.cooldown_seconds,
             "cooldown_timeout_seconds": args.cooldown_timeout,
             "max_load_per_logical_cpu": args.max_load_per_logical_cpu,

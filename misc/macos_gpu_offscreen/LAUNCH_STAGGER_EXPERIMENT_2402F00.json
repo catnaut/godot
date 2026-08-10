@@ -1,0 +1,211 @@
+{
+  "schema": "godot_macos_gpu_offscreen_launch_stagger_experiment_v1",
+  "status": "stopped_by_active_load_guard",
+  "source": {
+    "revision": "2402f00bc",
+    "version": "4.7.1.stable.custom_build.2402f00bc",
+    "binary_sha256": "cd876a9be41bc2908ddf31ba1752efa2ede10f590092a6d27293bd0a041684bf",
+    "binary": "/private/tmp/godot-offscreen-performance-runtime-2402f00-template-debug-arm64/godot.macos.template_debug.arm64"
+  },
+  "method": {
+    "project": "misc/macos_gpu_offscreen/fixtures/gpu_validation",
+    "cache_mode": "shared",
+    "cache_seed_strategy": "single_then_clone",
+    "sequential_cold_seed_processes": 1,
+    "warm_round_limit": 2,
+    "sample_interval_ms": 50,
+    "timeout_seconds": 90,
+    "active_load_average_1m_limit": 15.0,
+    "max_batch_footprint_fraction": 0.7,
+    "minimum_available_memory_gib": 3,
+    "native_window_probes": false,
+    "metal_diagnostics": false,
+    "twenty_four_processes_allowed": false
+  },
+  "runner_change": {
+    "launch_stagger_option": "--launch-stagger-ms",
+    "default_launch_stagger_ms": 0.0,
+    "semantics": "minimum target interval between actual successive Popen calls",
+    "launch_sampling": "already-launched processes remain sampled during stagger waits",
+    "recorded_timing": [
+      "actual_launch_wall_time_ns",
+      "actual_launch_monotonic_seconds",
+      "scheduled_launch_offsets_seconds",
+      "actual_launch_offsets_seconds",
+      "actual_interlaunch_intervals_seconds",
+      "actual_launch_span_seconds"
+    ],
+    "active_guard": "terminate exact launched process groups and stop escalation when active-batch 1m load or physical footprint crosses its hard limit",
+    "default_compatibility": "launch stagger 0 and launch gate none preserve immediate launch scheduling"
+  },
+  "artifacts": {
+    "n8_immediate_result": "/private/tmp/godot-offscreen-perf-stagger-2402f00-n8-0ms-v1/performance_result.json",
+    "n8_immediate_checkpoint": "/private/tmp/godot-offscreen-perf-stagger-2402f00-n8-0ms-v1/performance_checkpoint.json",
+    "n12_100ms_result": "/private/tmp/godot-offscreen-perf-stagger-2402f00-n12-100ms-v1/performance_result.json",
+    "n12_100ms_checkpoint": "/private/tmp/godot-offscreen-perf-stagger-2402f00-n12-100ms-v1/performance_checkpoint.json",
+    "no_stagger_reference_n8": "/private/tmp/godot-offscreen-perf-opt-2402f00-low-v1/performance_result.json",
+    "no_stagger_reference_n12": "/private/tmp/godot-offscreen-perf-opt-2402f00-high-v2/performance_result.json"
+  },
+  "n8_immediate_sanity": {
+    "passed": true,
+    "launch_stagger_ms": 0.0,
+    "cold_seed": {
+      "passed": true,
+      "batch_wall_seconds": 9.303634,
+      "startup_first_frame_seconds": 9.051908,
+      "cpu_seconds": 0.056582,
+      "peak_threads": 18,
+      "disk_read_bytes": 294912,
+      "disk_write_bytes": 13791232
+    },
+    "warm_rounds": [
+      {
+        "round": 1,
+        "batch_wall_seconds": 6.401613,
+        "startup_first_frame_median_seconds": 1.9235175,
+        "startup_first_frame_max_seconds": 6.115371,
+        "process_wall_median_seconds": 2.5531955,
+        "process_wall_max_seconds": 6.396021,
+        "cpu_median_seconds": 0.0078545,
+        "peak_threads": 19,
+        "peak_fds": 9,
+        "disk_read_median_bytes": 11364352,
+        "disk_read_sum_bytes": 71770112,
+        "disk_write_median_bytes": 1003520,
+        "disk_write_sum_bytes": 18481152,
+        "actual_launch_span_seconds": 0.014728,
+        "actual_interlaunch_interval_range_seconds": [0.001623, 0.003124],
+        "peak_load_average_1m": 3.280273
+      },
+      {
+        "round": 2,
+        "batch_wall_seconds": 0.823959,
+        "startup_first_frame_median_seconds": 0.493701,
+        "startup_first_frame_max_seconds": 0.50413,
+        "process_wall_median_seconds": 0.7014905,
+        "process_wall_max_seconds": 0.811918,
+        "cpu_median_seconds": 0.0063745,
+        "peak_threads": 10,
+        "peak_fds": 9,
+        "disk_read_median_bytes": 0,
+        "disk_read_sum_bytes": 8192,
+        "disk_write_median_bytes": 995328,
+        "disk_write_sum_bytes": 7933952,
+        "actual_launch_span_seconds": 0.015716,
+        "actual_interlaunch_interval_range_seconds": [0.00184, 0.003475],
+        "peak_load_average_1m": 3.280273
+      }
+    ],
+    "final_rgba8_sha256": "869cd1d8f3db143e5553354b85fbd6a97ccffec67117296e28fb53c34c8d192c",
+    "compute_exact_match": true,
+    "interpretation": "a fresh immediate-launch first warm round reproduced the stochastic compiler/startup tail while the second round returned to the normal N8 envelope"
+  },
+  "n12_100ms": {
+    "passed": false,
+    "launch_stagger_ms": 100.0,
+    "cold_seed": {
+      "passed": true,
+      "batch_wall_seconds": 9.366107,
+      "startup_first_frame_seconds": 9.091629,
+      "peak_load_average_1m": 5.541992
+    },
+    "warm_round_1": {
+      "status": "terminated_by_active_load_guard",
+      "target_processes": 12,
+      "launched_processes": 12,
+      "normally_completed_processes": 1,
+      "terminated_processes": 11,
+      "elapsed_batch_seconds_at_stop": 6.111918,
+      "actual_launch_span_seconds": 1.4061,
+      "actual_interlaunch_interval_range_seconds": [0.102851, 0.162327],
+      "prelaunch_load_average_1m": 5.5419921875,
+      "peak_load_average_1m": 15.865234,
+      "hard_load_average_1m_limit": 15.0,
+      "peak_threads": 16,
+      "peak_fds": 10,
+      "disk_read_median_bytes_at_stop": 184320,
+      "disk_read_sum_bytes_at_stop": 3465216,
+      "disk_write_median_bytes_at_stop": 565248,
+      "disk_write_sum_bytes_at_stop": 12201984,
+      "completed_process": {
+        "case_id": "shared_n12_warm_r01_p01",
+        "wall_seconds": 0.958825,
+        "startup_first_frame_seconds": 0.265784,
+        "peak_threads": 10,
+        "final_rgba8_sha256": "869cd1d8f3db143e5553354b85fbd6a97ccffec67117296e28fb53c34c8d192c",
+        "compute_exact_match": true
+      },
+      "incomplete_process_wall_range_at_stop_seconds": [4.705447, 6.002765],
+      "incomplete_processes_had_first_frame": false,
+      "cleanup": "all eleven live process groups received TERM, exited -15, and no task-owned Godot or runner remained"
+    },
+    "warm_round_2_started": false,
+    "interpretation": "100 ms fixed spacing did not prevent the startup/compiler herd and crossed the user-impact guard before a complete staggered batch existed"
+  },
+  "stopped_matrix": {
+    "n12_250ms_started": false,
+    "n16_100ms_started": false,
+    "n16_250ms_started": false,
+    "n24_started": false,
+    "reason": "the first N12 100 ms warm round crossed the hard active-load limit; escalation stopped immediately"
+  },
+  "declared_external_idle_exclusion": {
+    "pid": 90577,
+    "state": "Ss",
+    "rss_bytes": 12206080,
+    "threads": 2,
+    "user_cpu_nanoseconds_before": 1247144,
+    "system_cpu_nanoseconds_before": 1082886,
+    "user_cpu_nanoseconds_after": 1247144,
+    "system_cpu_nanoseconds_after": 1082886,
+    "cpu_delta_seconds": 0.0,
+    "treatment": "left untouched by explicit orchestrator instruction"
+  },
+  "fixed_stagger_decision": {
+    "recommended": false,
+    "conclusion": "a fixed 100 ms delay is not a general solution",
+    "evidence": [
+      "the requested minimum interval was achieved for all eleven adjacent launches",
+      "eleven of twelve processes still had no valid first-frame marker 4.7 to 6.0 seconds after launch",
+      "active 1m load crossed 15 and forced termination",
+      "there is no complete valid 100 ms batch from which to claim a latency improvement"
+    ],
+    "250ms_inference": "not measured and not assumed; the guard prohibited further escalation"
+  },
+  "first_frame_gate_design": {
+    "implemented_but_not_run": true,
+    "option": "--launch-gate=first-frame",
+    "default": "none",
+    "timeout_option": "--launch-gate-timeout",
+    "default_timeout_seconds": 30.0,
+    "semantics": "process i+1 launches only after process i emits a complete one-line marker with the expected schema; configured fixed stagger is also honored",
+    "fail_closed_conditions": [
+      "missing or partial marker until timeout",
+      "wrong marker schema",
+      "predecessor exit before a valid marker",
+      "active load or physical-footprint guard violation"
+    ],
+    "estimated_warm_batch_wall_seconds": {
+      "model": "approximately the sum of N-1 predecessor first-frame gates plus the final process drain time",
+      "assumed_valid_marker_range_per_process_seconds": [0.21, 0.5],
+      "assumed_final_drain_seconds": 0.55,
+      "n8": [2.0, 4.1],
+      "n12": [2.9, 6.1],
+      "n16": [3.7, 8.1],
+      "qualification": "planning estimate only; the mode was intentionally not executed"
+    },
+    "generality_limits": [
+      "requires this fixture marker or equivalent explicit application instrumentation",
+      "first frame does not prove that lazily compiled later shaders or later compute pipelines are quiescent",
+      "serializes startup and intentionally reduces launch throughput",
+      "long-running projects may overlap after their first frame and need a stronger readiness signal",
+      "a hung or crashing predecessor blocks further admission until fail-closed termination"
+    ]
+  },
+  "correctness": {
+    "completed_experiment_cases_preserved_exact_hash_and_compute": true,
+    "post_guard_strict_gate_started": false,
+    "reason_post_guard_gate_skipped": "the campaign was required to remain idle after the active-load threshold crossed",
+    "latest_separate_strict_gate_before_experiment": "/private/tmp/godot-offscreen-perf-opt-2402f00-correctness-v2/concurrency_result.json"
+  }
+}
