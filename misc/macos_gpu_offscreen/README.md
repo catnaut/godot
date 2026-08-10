@@ -13,6 +13,11 @@ python3 misc/macos_gpu_offscreen/test_runtime_defaults.py \
   --godot /path/to/godot.macos.editor.dev.arm64
 ```
 
+The matrix exercises both `--gpu-offscreen` and the equivalent explicit
+`--display-driver macos-offscreen` entry point. Every Godot child has a
+30-second hard timeout and isolated process-group TERM/KILL cleanup; adjust the
+per-case limit with `--timeout SECONDS`.
+
 Add `--include-window-control` to create a short-lived ordinary macOS window
 and confirm that normal mode retains its unlimited frame-rate default.
 
