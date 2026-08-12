@@ -1099,7 +1099,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Thread::make_main_thread();
 	set_current_thread_safe_for_nodes(true);
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	// Main can be set up more than once in embedded and test processes. Do not
 	// let an earlier invocation's opt-in gate affect the next invocation.
 	reset_macos_gpu_offscreen_setup_state();
