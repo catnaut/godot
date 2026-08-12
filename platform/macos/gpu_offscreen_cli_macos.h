@@ -44,3 +44,18 @@ public:
 		return !p_value.is_empty() && !p_value.begins_with("-") && p_value != "++";
 	}
 };
+
+struct MacOSGPUOffscreenStartupGateOptions {
+	static constexpr uint64_t DEFAULT_TIMEOUT_MSEC = 60000;
+	static constexpr int64_t MAX_TIMEOUT_SECONDS = 3600;
+
+	String path;
+	uint64_t timeout_msec = DEFAULT_TIMEOUT_MSEC;
+	bool timeout_explicit = false;
+
+	void reset() {
+		path = String();
+		timeout_msec = DEFAULT_TIMEOUT_MSEC;
+		timeout_explicit = false;
+	}
+};

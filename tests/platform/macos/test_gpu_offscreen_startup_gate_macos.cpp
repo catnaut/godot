@@ -35,13 +35,15 @@ TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
+
 #include "platform/macos/gpu_offscreen_cli_macos.h"
 #include "platform/macos/gpu_offscreen_startup_gate_macos.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
+
+#include <thread>
 
 namespace TestMacOSGPUOffscreenStartupGate {
 
@@ -53,6 +55,19 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate options do not consume flag
 	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value("--gpu-offscreen"));
 	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value(String("--version")));
 	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value("++"));
+}
+
+TEST_CASE("[macOS][Metal] GPU offscreen startup gate options reset between setups") {
+	MacOSGPUOffscreenStartupGateOptions options;
+	options.path = "/private/tmp/godot-offscreen/startup.lock";
+	options.timeout_msec = 1234;
+	options.timeout_explicit = true;
+
+	options.reset();
+
+	CHECK(options.path.is_empty());
+	CHECK(options.timeout_msec == MacOSGPUOffscreenStartupGateOptions::DEFAULT_TIMEOUT_MSEC);
+	CHECK_FALSE(options.timeout_explicit);
 }
 
 class ScopedPrivateDirectory {
@@ -129,7 +144,6 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate drains its source compile w
 	operation->finish();
 	CHECK(gate->get_outstanding_source_compile_count() == 0);
 	CHECK_FALSE(gate->is_lock_held());
-
 }
 
 TEST_CASE("[macOS][Metal] GPU offscreen startup gate times out and can be reacquired") {

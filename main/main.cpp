@@ -48,8 +48,8 @@
 #include "core/io/image_loader.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
-#include "core/object/class_db.h"
 #include "core/object/callable_mp.h"
+#include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
 #include "core/os/os.h"
@@ -314,11 +314,7 @@ static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_WORKER_THREADS = 2;
 #endif
 static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_MAX_FPS = 240;
 #ifdef THREADS_ENABLED
-static constexpr uint64_t MACOS_GPU_OFFSCREEN_STARTUP_GATE_DEFAULT_TIMEOUT_MSEC = 60000;
-static constexpr int64_t MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS = 3600;
-static String macos_gpu_offscreen_startup_gate_path;
-static uint64_t macos_gpu_offscreen_startup_gate_timeout_msec = MACOS_GPU_OFFSCREEN_STARTUP_GATE_DEFAULT_TIMEOUT_MSEC;
-static bool macos_gpu_offscreen_startup_gate_timeout_explicit = false;
+static MacOSGPUOffscreenStartupGateOptions macos_gpu_offscreen_startup_gate_options;
 static std::shared_ptr<MacOSGPUOffscreenStartupGate> macos_gpu_offscreen_startup_gate;
 #endif
 #endif
@@ -340,6 +336,11 @@ static void release_macos_gpu_offscreen_startup_gate() {
 	MacOSGPUOffscreenStartupGate::clear_active_wave(gate);
 	gate->force_release();
 	macos_gpu_offscreen_startup_gate.reset();
+}
+
+static void reset_macos_gpu_offscreen_setup_state() {
+	release_macos_gpu_offscreen_startup_gate();
+	macos_gpu_offscreen_startup_gate_options.reset();
 }
 
 static void close_macos_gpu_offscreen_startup_submission_wave() {
@@ -1098,6 +1099,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Thread::make_main_thread();
 	set_current_thread_safe_for_nodes(true);
 
+#ifdef MACOS_ENABLED
+	// Main can be set up more than once in embedded and test processes. Do not
+	// let an earlier invocation's opt-in gate affect the next invocation.
+	reset_macos_gpu_offscreen_setup_state();
+#endif
+
 	OS::get_singleton()->initialize();
 
 	CoreGlobals::print_ready = true;
@@ -1597,9 +1604,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		} else if (arg == "--gpu-offscreen-startup-gate") {
 #if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 			if (N && MacOSGPUOffscreenCLI::has_option_value(N->get())) {
-				macos_gpu_offscreen_startup_gate_path = N->get();
+				macos_gpu_offscreen_startup_gate_options.path = N->get();
 				N = N->next();
-				if (!macos_gpu_offscreen_startup_gate_path.begins_with("/")) {
+				if (!macos_gpu_offscreen_startup_gate_options.path.begins_with("/")) {
 					OS::get_singleton()->printerr("--gpu-offscreen-startup-gate requires an absolute POSIX lock path, aborting.\n");
 					goto error;
 				}
@@ -1620,12 +1627,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				const String timeout_argument = N->get();
 				N = N->next();
 				const int64_t timeout_seconds = timeout_argument.to_int();
-				if (!timeout_argument.is_valid_int() || timeout_seconds < 1 || timeout_seconds > MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS) {
-					OS::get_singleton()->printerr("Invalid GPU offscreen startup gate timeout '%s'; expected an integer from 1 to %d seconds, aborting.\n", timeout_argument.utf8().get_data(), int(MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS));
+				if (!timeout_argument.is_valid_int() || timeout_seconds < 1 || timeout_seconds > MacOSGPUOffscreenStartupGateOptions::MAX_TIMEOUT_SECONDS) {
+					OS::get_singleton()->printerr("Invalid GPU offscreen startup gate timeout '%s'; expected an integer from 1 to %d seconds, aborting.\n", timeout_argument.utf8().get_data(), int(MacOSGPUOffscreenStartupGateOptions::MAX_TIMEOUT_SECONDS));
 					goto error;
 				}
-				macos_gpu_offscreen_startup_gate_timeout_msec = uint64_t(timeout_seconds) * 1000;
-				macos_gpu_offscreen_startup_gate_timeout_explicit = true;
+				macos_gpu_offscreen_startup_gate_options.timeout_msec = uint64_t(timeout_seconds) * 1000;
+				macos_gpu_offscreen_startup_gate_options.timeout_explicit = true;
 			} else {
 				OS::get_singleton()->printerr("Missing timeout for --gpu-offscreen-startup-gate-timeout, aborting.\n");
 				goto error;
@@ -2215,11 +2222,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 
 #if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
-	if (macos_gpu_offscreen_startup_gate_timeout_explicit && macos_gpu_offscreen_startup_gate_path.is_empty()) {
+	if (macos_gpu_offscreen_startup_gate_options.timeout_explicit && macos_gpu_offscreen_startup_gate_options.path.is_empty()) {
 		OS::get_singleton()->printerr("--gpu-offscreen-startup-gate-timeout requires --gpu-offscreen-startup-gate, aborting.\n");
 		goto error;
 	}
-	if (!macos_gpu_offscreen_startup_gate_path.is_empty() && !gpu_offscreen_requested) {
+	if (!macos_gpu_offscreen_startup_gate_options.path.is_empty() && !gpu_offscreen_requested) {
 		OS::get_singleton()->printerr("--gpu-offscreen-startup-gate is only valid with macOS GPU offscreen mode, aborting.\n");
 		goto error;
 	}
@@ -3264,14 +3271,14 @@ Error Main::setup2(bool p_show_boot_logo) {
 	print_header(false);
 
 #if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
-	if (!macos_gpu_offscreen_startup_gate_path.is_empty()) {
+	if (!macos_gpu_offscreen_startup_gate_options.path.is_empty()) {
 		macos_gpu_offscreen_startup_gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
 		const Error gate_error = macos_gpu_offscreen_startup_gate->acquire(
-				macos_gpu_offscreen_startup_gate_path,
-				macos_gpu_offscreen_startup_gate_timeout_msec,
-				macos_gpu_offscreen_startup_gate_timeout_msec);
+				macos_gpu_offscreen_startup_gate_options.path,
+				macos_gpu_offscreen_startup_gate_options.timeout_msec,
+				macos_gpu_offscreen_startup_gate_options.timeout_msec);
 		if (gate_error != OK) {
-			ERR_PRINT(vformat("Failed to acquire macOS GPU offscreen startup gate '%s' (error %d); refusing to continue without coordination.", macos_gpu_offscreen_startup_gate_path, int(gate_error)));
+			ERR_PRINT(vformat("Failed to acquire macOS GPU offscreen startup gate '%s' (error %d); refusing to continue without coordination.", macos_gpu_offscreen_startup_gate_options.path, int(gate_error)));
 			return gate_error;
 		}
 		MacOSGPUOffscreenStartupGate::publish_active_wave(macos_gpu_offscreen_startup_gate);

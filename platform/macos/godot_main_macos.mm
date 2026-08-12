@@ -33,6 +33,7 @@
 
 #include "core/profiling/profiling.h"
 #include "main/main.h"
+
 #include "platform/macos/gpu_offscreen_cli_macos.h"
 
 #if defined(METAL_ENABLED)
