@@ -37,7 +37,9 @@
 #if defined(METAL_ENABLED)
 #include "drivers/metal/metal_runtime_diagnostics.h"
 #include "drivers/metal/rendering_context_driver_metal.h"
+#if defined(THREADS_ENABLED)
 #include "platform/macos/gpu_offscreen_startup_gate_macos.h"
+#endif
 #endif
 #endif
 
@@ -56,7 +58,9 @@ Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &p_renderi
 	ERR_FAIL_COND_V(p_rendering_driver != "metal", ERR_INVALID_PARAMETER);
 
 	RenderingContextDriverMetal *metal_rendering_context = memnew(RenderingContextDriverMetal);
+#if defined(THREADS_ENABLED)
 	metal_rendering_context->set_shader_compile_startup_wave(MacOSGPUOffscreenStartupGate::get_active_wave());
+#endif
 	rendering_context = metal_rendering_context;
 	Error err = rendering_context->initialize();
 	if (err != OK) {

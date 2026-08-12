@@ -164,6 +164,13 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 		godot_cleanup_profiler();
 		return EXIT_FAILURE;
 	}
+#if !defined(THREADS_ENABLED)
+	if (has_gpu_offscreen_startup_gate || has_gpu_offscreen_startup_gate_timeout) {
+		fprintf(stderr, "ERROR: --gpu-offscreen-startup-gate requires a build with threading support.\n");
+		godot_cleanup_profiler();
+		return EXIT_FAILURE;
+	}
+#endif
 
 	if (is_gpu_offscreen) {
 		const char *conflict = nullptr;

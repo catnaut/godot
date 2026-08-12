@@ -13,7 +13,6 @@ files = [
     "display_server_macos_base.mm",
     "display_server_macos.mm",
     "display_server_macos_offscreen.cpp",
-    "gpu_offscreen_startup_gate_macos.cpp",
     "godot_button_view.mm",
     "godot_content_view.mm",
     "godot_core_cursor.mm",
@@ -31,6 +30,9 @@ files = [
     "gl_manager_macos_legacy.mm",
     "godot_progress_view.mm",
 ]
+
+if env["threads"]:
+    files += ["gpu_offscreen_startup_gate_macos.cpp"]
 
 if env["angle"]:
     files += ["gl_manager_macos_angle.mm"]

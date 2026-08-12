@@ -31,7 +31,7 @@
 
 TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 
-#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+#if defined(MACOS_ENABLED) && defined(METAL_ENABLED) && defined(THREADS_ENABLED)
 
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
@@ -307,4 +307,4 @@ TEST_CASE("[macOS][Metal] GPU offscreen startup gate active wave registry is exp
 
 } // namespace TestMacOSGPUOffscreenStartupGate
 
-#endif // MACOS_ENABLED && METAL_ENABLED
+#endif // MACOS_ENABLED && METAL_ENABLED && THREADS_ENABLED

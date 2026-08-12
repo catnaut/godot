@@ -87,7 +87,7 @@
 #include "modules/register_module_types.h"
 #include "platform/register_platform_apis.h"
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 #include "platform/macos/gpu_offscreen_startup_gate_macos.h"
 #endif
 
@@ -306,14 +306,18 @@ static const String NULL_DISPLAY_DRIVER("headless");
 static const String EMBEDDED_DISPLAY_DRIVER("embedded");
 #ifdef MACOS_ENABLED
 static const String MACOS_GPU_OFFSCREEN_DISPLAY_DRIVER("macos-offscreen");
+#ifdef THREADS_ENABLED
 static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_WORKER_THREADS = 2;
+#endif
 static constexpr int MACOS_GPU_OFFSCREEN_DEFAULT_MAX_FPS = 240;
+#ifdef THREADS_ENABLED
 static constexpr uint64_t MACOS_GPU_OFFSCREEN_STARTUP_GATE_DEFAULT_TIMEOUT_MSEC = 60000;
 static constexpr int64_t MACOS_GPU_OFFSCREEN_STARTUP_GATE_MAX_TIMEOUT_SECONDS = 3600;
 static String macos_gpu_offscreen_startup_gate_path;
 static uint64_t macos_gpu_offscreen_startup_gate_timeout_msec = MACOS_GPU_OFFSCREEN_STARTUP_GATE_DEFAULT_TIMEOUT_MSEC;
 static bool macos_gpu_offscreen_startup_gate_timeout_explicit = false;
 static std::shared_ptr<MacOSGPUOffscreenStartupGate> macos_gpu_offscreen_startup_gate;
+#endif
 #endif
 static const String NULL_AUDIO_DRIVER("Dummy");
 
@@ -324,7 +328,7 @@ static const int OPTION_COLUMN_LENGTH = 32;
 
 /* Helper methods */
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 static void release_macos_gpu_offscreen_startup_gate() {
 	std::shared_ptr<MacOSGPUOffscreenStartupGate> gate = macos_gpu_offscreen_startup_gate;
 	if (gate == nullptr) {
@@ -674,11 +678,14 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--text-driver <driver>", "Text driver (used for font rendering, bidirectional support and shaping).\n");
 	print_help_option("--tablet-driver <driver>", "Pen tablet input driver.\n");
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	print_help_option("--gpu-offscreen", "Enable strict macOS GPU offscreen mode (--display-driver macos-offscreen, Metal, Forward+; no native window or presentation; default 240 FPS cap).\n");
 	print_help_option("", "Use --max-fps 0 to request unlimited offscreen frame throughput.\n");
 	print_help_option("--gpu-offscreen-startup-gate <absolute-path>", "Coordinate explicitly opted-in GPU offscreen startups with a private POSIX lock file.\n");
 	print_help_option("--gpu-offscreen-startup-gate-timeout <seconds>", "Fail if the startup gate cannot be acquired, or force-release a held startup gate, after this timeout (default: 60 seconds).\n");
+#elif defined(MACOS_ENABLED)
+	print_help_option("--gpu-offscreen", "Enable strict macOS GPU offscreen mode (--display-driver macos-offscreen, Metal, Forward+; no native window or presentation; default 240 FPS cap).\n");
+	print_help_option("", "Use --max-fps 0 to request unlimited offscreen frame throughput.\n");
 #endif
 	print_help_option("--log-file <file>", "Write output/error log to the specified path instead of the default location defined by the project.\n");
 	print_help_option("", "<file> path should be absolute or relative to the project directory.\n");
@@ -1585,7 +1592,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			goto error;
 #endif
 		} else if (arg == "--gpu-offscreen-startup-gate") {
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 			if (N) {
 				macos_gpu_offscreen_startup_gate_path = N->get();
 				N = N->next();
@@ -1597,12 +1604,15 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->printerr("Missing lock path for --gpu-offscreen-startup-gate, aborting.\n");
 				goto error;
 			}
+#elif defined(MACOS_ENABLED)
+			OS::get_singleton()->printerr("--gpu-offscreen-startup-gate requires a build with threading support, aborting.\n");
+			goto error;
 #else
 			OS::get_singleton()->printerr("--gpu-offscreen-startup-gate is only supported on macOS, aborting.\n");
 			goto error;
 #endif
 		} else if (arg == "--gpu-offscreen-startup-gate-timeout") {
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 			if (N) {
 				const String timeout_argument = N->get();
 				N = N->next();
@@ -1617,6 +1627,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->printerr("Missing timeout for --gpu-offscreen-startup-gate-timeout, aborting.\n");
 				goto error;
 			}
+#elif defined(MACOS_ENABLED)
+			OS::get_singleton()->printerr("--gpu-offscreen-startup-gate-timeout requires a build with threading support, aborting.\n");
+			goto error;
 #else
 			OS::get_singleton()->printerr("--gpu-offscreen-startup-gate-timeout is only supported on macOS, aborting.\n");
 			goto error;
@@ -2198,7 +2211,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 #endif
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	if (macos_gpu_offscreen_startup_gate_timeout_explicit && macos_gpu_offscreen_startup_gate_path.is_empty()) {
 		OS::get_singleton()->printerr("--gpu-offscreen-startup-gate-timeout requires --gpu-offscreen-startup-gate, aborting.\n");
 		goto error;
@@ -3144,7 +3157,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 error:
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	release_macos_gpu_offscreen_startup_gate();
 #endif
 
@@ -3237,7 +3250,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 	GodotProfileZone("setup2");
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Setup2");
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	MacOSGPUOffscreenStartupGateFailureGuard startup_gate_failure_guard;
 #endif
 
@@ -3247,7 +3260,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 	// Don't use rich formatting to prevent ANSI escape codes from being written to log files.
 	print_header(false);
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	if (!macos_gpu_offscreen_startup_gate_path.is_empty()) {
 		macos_gpu_offscreen_startup_gate = std::make_shared<MacOSGPUOffscreenStartupGate>();
 		const Error gate_error = macos_gpu_offscreen_startup_gate->acquire(
@@ -4159,7 +4172,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 	OS::get_singleton()->benchmark_end_measure("Startup", "Main::Setup2");
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	startup_gate_failure_guard.disarm();
 #endif
 
@@ -4262,7 +4275,7 @@ int Main::start() {
 	GodotProfileZone("start");
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Start");
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	MacOSGPUOffscreenStartupGateFailureGuard startup_gate_failure_guard;
 #endif
 
@@ -5135,7 +5148,7 @@ int Main::start() {
 	}
 #endif
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	if (macos_gpu_offscreen_startup_gate != nullptr) {
 		RenderingServer::get_singleton()->request_frame_drawn_callback(callable_mp_static(close_macos_gpu_offscreen_startup_submission_wave));
 	}
@@ -5475,7 +5488,7 @@ void Main::force_redraw() {
 void Main::cleanup(bool p_force) {
 	GodotProfileZone("cleanup");
 	OS::get_singleton()->benchmark_begin_measure("Shutdown", "Main::Cleanup");
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
 	release_macos_gpu_offscreen_startup_gate();
 #endif
 	if (!p_force) {
