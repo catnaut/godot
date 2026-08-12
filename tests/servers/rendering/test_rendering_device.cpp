@@ -52,6 +52,10 @@ struct TestRenderingDeviceScreenAccess {
 	static uint32_t remove_swap_chain_from_present_list(LocalVector<RenderingDeviceDriver::SwapChainID> &r_present_list, RenderingDeviceDriver::SwapChainID p_swap_chain) {
 		return RenderingDevice::_screen_remove_swap_chain_from_present_list(r_present_list, p_swap_chain);
 	}
+
+	static bool add_completed_offscreen_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen) {
+		return RenderingDevice::_screen_add_completed_offscreen_screen(r_completed_screens, p_screen);
+	}
 };
 
 namespace TestRenderingDevice {
@@ -102,6 +106,20 @@ TEST_CASE("[RenderingDevice] Texture-backed screen uses the native SDR output co
 	CHECK(usage.has_flag(RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT));
 	CHECK_FALSE(usage.has_flag(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT));
 	CHECK_FALSE(usage.has_flag(RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT));
+}
+
+TEST_CASE("[RenderingDevice] Completed offscreen screens are tracked once per frame") {
+	LocalVector<DisplayServerEnums::WindowID> completed_screens;
+	const DisplayServerEnums::WindowID first = 7;
+	const DisplayServerEnums::WindowID second = 11;
+
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::add_completed_offscreen_screen(completed_screens, DisplayServerEnums::INVALID_WINDOW_ID));
+	CHECK(TestRenderingDeviceScreenAccess::add_completed_offscreen_screen(completed_screens, first));
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::add_completed_offscreen_screen(completed_screens, first));
+	CHECK(TestRenderingDeviceScreenAccess::add_completed_offscreen_screen(completed_screens, second));
+	REQUIRE(completed_screens.size() == 2);
+	CHECK(completed_screens[0] == first);
+	CHECK(completed_screens[1] == second);
 }
 
 TEST_CASE("[RenderingDevice] Freeing a screen removes every pending presentation") {

@@ -5404,6 +5404,19 @@ BitField<RenderingDevice::TextureUsageBits> RenderingDevice::_screen_get_offscre
 	return TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 }
 
+bool RenderingDevice::_screen_add_completed_offscreen_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen) {
+	if (p_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		return false;
+	}
+	for (DisplayServerEnums::WindowID screen : r_completed_screens) {
+		if (screen == p_screen) {
+			return false;
+		}
+	}
+	r_completed_screens.push_back(p_screen);
+	return true;
+}
+
 uint32_t RenderingDevice::_screen_remove_swap_chain_from_present_list(LocalVector<RDD::SwapChainID> &r_present_list, RDD::SwapChainID p_swap_chain) {
 	uint32_t removed = 0;
 	uint32_t index = 0;
@@ -5546,23 +5559,10 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	ERR_FAIL_COND_V_MSG(output_it == screen_outputs.end(), ERR_CANT_CREATE, "A screen output was not created for the screen.");
 
 	if (output_it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
-#ifdef DEV_ENABLED
-		const uint32_t native_present_count = frames[frame].swap_chains_to_present.size();
-#endif
 		// The texture is a normal tracked RD resource. Metal queue ordering and
 		// the resource tracker serialize successive frame writes, so no native
-		// acquisition or presentation bookkeeping is required.
-		bool already_written = false;
-		for (DisplayServerEnums::WindowID screen : frames[frame].offscreen_screens_written) {
-			if (screen == p_screen) {
-				already_written = true;
-				break;
-			}
-		}
-		if (!already_written) {
-			frames[frame].offscreen_screens_written.push_back(p_screen);
-		}
-		DEV_ASSERT(frames[frame].swap_chains_to_present.size() == native_present_count);
+		// acquisition or presentation bookkeeping is required. Completion is
+		// recorded when the final screen draw list is ended, not during prepare.
 		return OK;
 	}
 
@@ -5798,7 +5798,11 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	ERR_FAIL_COND_V_MSG(output_it == screen_outputs.end(), INVALID_ID, "Screen output was never created.");
 
 	if (output_it->value.type == ScreenOutput::Type::TEXTURE_OFFSCREEN) {
-		return draw_list_begin(output_it->value.framebuffer, DRAW_CLEAR_COLOR_0, Vector<Color>({ p_clear_color }), 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::BLIT_PASS);
+		const DrawListID draw_list_id = draw_list_begin(output_it->value.framebuffer, DRAW_CLEAR_COLOR_0, Vector<Color>({ p_clear_color }), 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::BLIT_PASS);
+		if (draw_list_id != INVALID_ID) {
+			draw_list.offscreen_screen = p_screen;
+		}
+		return draw_list_id;
 	}
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
@@ -6632,6 +6636,7 @@ void RenderingDevice::draw_list_end() {
 
 	ERR_FAIL_COND_MSG(!draw_list.active, "Immediate draw list is already inactive.");
 
+	const DisplayServerEnums::WindowID completed_offscreen_screen = draw_list.offscreen_screen;
 	draw_graph.add_draw_list_end();
 
 	_draw_list_end();
@@ -6651,6 +6656,8 @@ void RenderingDevice::draw_list_end() {
 	}
 
 	draw_list_bound_textures.clear();
+
+	_screen_add_completed_offscreen_screen(frames[frame].offscreen_screens_written, completed_offscreen_screen);
 }
 
 /***************************/
