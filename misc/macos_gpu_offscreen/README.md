@@ -175,6 +175,12 @@ GODOT_WINDOW_PROBE_BUILD_DIR=/private/tmp/godot-window-probe \
   misc/macos_gpu_offscreen/build_window_probe.sh
 ```
 
+The explicit build directory must be an absolute, empty, non-symlink path.
+Concurrent builders cannot share it. Without
+`GODOT_WINDOW_PROBE_BUILD_DIR`, the script uses a private `mktemp` directory
+and removes the diagnostic artifacts on exit; use an explicit directory when
+the binaries must survive for a later runner invocation.
+
 This creates:
 
 - `libgodot_nswindow_probe.dylib`, a `DYLD_INSERT_LIBRARIES` probe installed

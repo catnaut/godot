@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -65,6 +64,36 @@ class PerformanceBaselineTest(unittest.TestCase):
         self.assertEqual(args.launch_stagger_ms, 0.0)
         self.assertEqual(args.launch_gate, "none")
         self.assertEqual(args.rounds, 1)
+
+    def test_correctness_runner_timeout_is_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="godot-perf-correctness-") as temporary:
+            root = Path(temporary)
+            output_dir = root / "output"
+            output_dir.mkdir()
+            args = SimpleNamespace(
+                correctness_probe_build_dir=root / "probes",
+                project=root / "project",
+                correctness_processes=4,
+                correctness_runner_timeout=0.25,
+                timeout=1.0,
+            )
+            timed_out = SimpleNamespace(
+                returncode=-15,
+                stdout="",
+                stderr="",
+                timed_out=True,
+            )
+            with mock.patch.object(
+                baseline, "run_process", return_value=timed_out
+            ) as run_process:
+                result = baseline.run_correctness_gate(
+                    Path("/synthetic/godot"), output_dir, args
+                )
+            self.assertIsNotNone(result)
+            self.assertTrue(result["timed_out"])
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["timeout_seconds"], 0.25)
+            self.assertEqual(run_process.call_args.args[1], 0.25)
 
     def test_first_frame_launch_gate_is_fail_closed(self) -> None:
         running = SimpleNamespace(poll=lambda: None)

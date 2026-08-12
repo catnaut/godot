@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -27,9 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from process_utils import run_process
 from run_concurrency_stress import ProjectSpec, prepare_project, snapshot_cache_roots
 from run_gpu_fixture import build_command, parse_fixture_result, tail_bytes
-
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PROJECT = SCRIPT_DIR / "fixtures" / "gpu_validation"
@@ -41,7 +42,7 @@ PROC_PIDLISTFDS = 1
 PROC_PIDTASKINFO = 4
 RUSAGE_INFO_V4 = 4
 PROCESS_TERM_GRACE_SECONDS = 2.0
-ACTIVE_CASES: list["RunningCase"] = []
+ACTIVE_CASES: list[RunningCase] = []
 
 
 class ProcTaskInfo(ctypes.Structure):
@@ -361,6 +362,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--correctness-processes", type=int, default=4)
     parser.add_argument(
+        "--correctness-runner-timeout",
+        type=float,
+        default=480.0,
+        help="Outer hard timeout for the optional correctness runner (default: 480 seconds).",
+    )
+    parser.add_argument(
         "--extra-godot-arg",
         action="append",
         default=[],
@@ -406,6 +413,11 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-batch-footprint-fraction must be in [0.05, 0.95]")
     if args.correctness_processes < 4:
         parser.error("--correctness-processes must be at least 4")
+    if (
+        not math.isfinite(args.correctness_runner_timeout)
+        or args.correctness_runner_timeout <= 0
+    ):
+        parser.error("--correctness-runner-timeout must be positive")
     return args
 
 
@@ -1449,7 +1461,7 @@ def run_correctness_gate(
         str(args.timeout),
     ]
     started = time.monotonic()
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    completed = run_process(command, args.correctness_runner_timeout)
     parsed: dict[str, Any] | None = None
     if result_path.is_file():
         try:
@@ -1464,7 +1476,13 @@ def run_correctness_gate(
         "command": command,
         "duration_seconds": round(time.monotonic() - started, 6),
         "exit_code": completed.returncode,
-        "passed": completed.returncode == 0 and bool(parsed and parsed.get("passed")),
+        "timed_out": completed.timed_out,
+        "timeout_seconds": args.correctness_runner_timeout,
+        "passed": (
+            not completed.timed_out
+            and completed.returncode == 0
+            and bool(parsed and parsed.get("passed"))
+        ),
         "result_path": str(result_path),
         "result_schema": parsed.get("schema") if parsed else None,
         "failure_count": len(parsed.get("failures", [])) if parsed else None,
