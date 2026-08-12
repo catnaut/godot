@@ -37,8 +37,14 @@ TEST_FORCE_LINK(test_file_access)
 #include "tests/test_utils.h"
 
 #ifdef MACOS_ENABLED
+#include "core/os/os.h"
+
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
 #endif
 
 namespace TestFileAccess {
@@ -303,62 +309,76 @@ TEST_CASE("[FileAccess] Cursor positioning") {
 }
 
 #ifdef MACOS_ENABLED
-TEST_CASE("[FileAccess] Flush reports delayed write errors") {
-	const String file_path = TestUtils::get_temp_path("file_access_flush_limit.bin");
+static constexpr const char *FILE_ACCESS_FLUSH_LIMIT_CHILD_COMMAND = "file-access-flush-limit-child";
+
+enum FlushLimitChildExitCode {
+	FLUSH_LIMIT_CHILD_OK = 0,
+	FLUSH_LIMIT_CHILD_OPEN_FAILED = 1,
+	FLUSH_LIMIT_CHILD_SIGNAL_SETUP_FAILED = 2,
+	FLUSH_LIMIT_CHILD_LIMIT_SETUP_FAILED = 3,
+	FLUSH_LIMIT_CHILD_WRITE_FAILED = 4,
+	FLUSH_LIMIT_CHILD_WRONG_ERROR = 5,
+	FLUSH_LIMIT_CHILD_EXEC_FAILED = 127,
+};
+
+static void run_flush_limit_child() {
+	const String file_path = TestUtils::get_temp_path(vformat("file_access_flush_limit_%d.bin", getpid()));
 	DirAccess::remove_absolute(file_path);
 
 	Error open_error = OK;
 	Ref<FileAccess> file = FileAccess::open(file_path, FileAccess::WRITE, &open_error);
-	REQUIRE(open_error == OK);
-	REQUIRE(file.is_valid());
-	if (file.is_null()) {
-		return;
+	if (open_error != OK || file.is_null()) {
+		_exit(FLUSH_LIMIT_CHILD_OPEN_FAILED);
 	}
 
-	struct rlimit original_limit = {};
-	struct sigaction original_action = {};
-	bool limit_changed = false;
-	bool action_changed = false;
-	bool setup_succeeded = getrlimit(RLIMIT_FSIZE, &original_limit) == 0 && sigaction(SIGXFSZ, nullptr, &original_action) == 0;
-	if (setup_succeeded) {
-		struct sigaction ignore_action = {};
-		ignore_action.sa_handler = SIG_IGN;
-		sigemptyset(&ignore_action.sa_mask);
-		action_changed = sigaction(SIGXFSZ, &ignore_action, nullptr) == 0;
-		setup_succeeded = action_changed;
+	struct sigaction ignore_action = {};
+	ignore_action.sa_handler = SIG_IGN;
+	sigemptyset(&ignore_action.sa_mask);
+	if (sigaction(SIGXFSZ, &ignore_action, nullptr) != 0) {
+		_exit(FLUSH_LIMIT_CHILD_SIGNAL_SETUP_FAILED);
 	}
-	if (setup_succeeded) {
-		struct rlimit limited = original_limit;
-		limited.rlim_cur = 0;
-		limit_changed = setrlimit(RLIMIT_FSIZE, &limited) == 0;
-		setup_succeeded = limit_changed;
+
+	struct rlimit limited = {};
+	if (getrlimit(RLIMIT_FSIZE, &limited) != 0) {
+		_exit(FLUSH_LIMIT_CHILD_LIMIT_SETUP_FAILED);
+	}
+	limited.rlim_cur = 0;
+	if (setrlimit(RLIMIT_FSIZE, &limited) != 0) {
+		_exit(FLUSH_LIMIT_CHILD_LIMIT_SETUP_FAILED);
 	}
 
 	uint8_t data[512] = {};
-	bool write_succeeded = false;
-	Error flush_error = FAILED;
-	if (setup_succeeded) {
-		write_succeeded = file->store_buffer(data, sizeof(data));
-		file->flush();
-		flush_error = file->get_error();
+	if (!file->store_buffer(data, sizeof(data))) {
+		_exit(FLUSH_LIMIT_CHILD_WRITE_FAILED);
 	}
+	file->flush();
+	const Error flush_error = file->get_error();
 	file->close();
+	_exit(flush_error == ERR_FILE_CANT_WRITE ? FLUSH_LIMIT_CHILD_OK : FLUSH_LIMIT_CHILD_WRONG_ERROR);
+}
 
-	bool limit_restored = true;
-	if (limit_changed) {
-		limit_restored = setrlimit(RLIMIT_FSIZE, &original_limit) == 0;
-	}
-	bool action_restored = true;
-	if (action_changed) {
-		action_restored = sigaction(SIGXFSZ, &original_action, nullptr) == 0;
-	}
-	DirAccess::remove_absolute(file_path);
+REGISTER_TEST_COMMAND(FILE_ACCESS_FLUSH_LIMIT_CHILD_COMMAND, &run_flush_limit_child);
 
-	REQUIRE(setup_succeeded);
-	REQUIRE(limit_restored);
-	REQUIRE(action_restored);
-	CHECK(write_succeeded);
-	CHECK(flush_error == ERR_FILE_CANT_WRITE);
+TEST_CASE("[FileAccess] Flush reports delayed write errors") {
+	const CharString executable_path = OS::get_singleton()->get_executable_path().utf8();
+	const pid_t child_pid = fork();
+	REQUIRE(child_pid >= 0);
+	if (child_pid == 0) {
+		execl(executable_path.get_data(), executable_path.get_data(), "--test", FILE_ACCESS_FLUSH_LIMIT_CHILD_COMMAND, nullptr);
+		_exit(FLUSH_LIMIT_CHILD_EXEC_FAILED);
+	}
+
+	int child_status = 0;
+	pid_t wait_result = -1;
+	do {
+		wait_result = waitpid(child_pid, &child_status, 0);
+	} while (wait_result < 0 && errno == EINTR);
+
+	REQUIRE(wait_result == child_pid);
+	REQUIRE(WIFEXITED(child_status));
+	if (WIFEXITED(child_status)) {
+		CHECK(WEXITSTATUS(child_status) == FLUSH_LIMIT_CHILD_OK);
+	}
 }
 #endif
 
