@@ -5404,8 +5404,12 @@ BitField<RenderingDevice::TextureUsageBits> RenderingDevice::_screen_get_offscre
 	return TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 }
 
+bool RenderingDevice::_screen_is_valid_offscreen_id(DisplayServerEnums::WindowID p_screen) {
+	return p_screen != DisplayServerEnums::INVALID_WINDOW_ID;
+}
+
 bool RenderingDevice::_screen_add_completed_offscreen_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen) {
-	if (p_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+	if (!_screen_is_valid_offscreen_id(p_screen)) {
 		return false;
 	}
 	for (DisplayServerEnums::WindowID screen : r_completed_screens) {
@@ -5491,6 +5495,7 @@ Error RenderingDevice::screen_create(DisplayServerEnums::WindowID p_screen) {
 Error RenderingDevice::screen_create_offscreen(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
 	_THREAD_SAFE_METHOD_
 
+	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_id(p_screen), ERR_INVALID_PARAMETER, "An offscreen screen output requires a valid screen ID.");
 	ERR_FAIL_COND_V_MSG(screen_outputs.has(p_screen), ERR_CANT_CREATE, "A screen output was already created for the screen.");
 
 	RID texture;

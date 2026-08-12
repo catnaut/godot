@@ -49,6 +49,10 @@ struct TestRenderingDeviceScreenAccess {
 		return RenderingDevice::_screen_get_offscreen_texture_usage();
 	}
 
+	static bool is_valid_offscreen_id(DisplayServerEnums::WindowID p_screen) {
+		return RenderingDevice::_screen_is_valid_offscreen_id(p_screen);
+	}
+
 	static uint32_t remove_swap_chain_from_present_list(LocalVector<RenderingDeviceDriver::SwapChainID> &r_present_list, RenderingDeviceDriver::SwapChainID p_swap_chain) {
 		return RenderingDevice::_screen_remove_swap_chain_from_present_list(r_present_list, p_swap_chain);
 	}
@@ -120,6 +124,12 @@ TEST_CASE("[RenderingDevice] Completed offscreen screens are tracked once per fr
 	REQUIRE(completed_screens.size() == 2);
 	CHECK(completed_screens[0] == first);
 	CHECK(completed_screens[1] == second);
+}
+
+TEST_CASE("[RenderingDevice] Offscreen screens require a usable screen ID") {
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::is_valid_offscreen_id(DisplayServerEnums::INVALID_WINDOW_ID));
+	CHECK(TestRenderingDeviceScreenAccess::is_valid_offscreen_id(DisplayServerEnums::MAIN_WINDOW_ID));
+	CHECK(TestRenderingDeviceScreenAccess::is_valid_offscreen_id(7));
 }
 
 TEST_CASE("[RenderingDevice] Freeing a screen removes every pending presentation") {

@@ -1354,6 +1354,7 @@ private:
 	static DataFormat _screen_get_offscreen_format();
 	static ColorSpace _screen_get_offscreen_color_space();
 	static BitField<TextureUsageBits> _screen_get_offscreen_texture_usage();
+	static bool _screen_is_valid_offscreen_id(DisplayServerEnums::WindowID p_screen);
 	static bool _screen_add_completed_offscreen_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen);
 	static uint32_t _screen_remove_swap_chain_from_present_list(LocalVector<RDD::SwapChainID> &r_present_list, RDD::SwapChainID p_swap_chain);
 	Error _screen_allocate_offscreen_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer);
