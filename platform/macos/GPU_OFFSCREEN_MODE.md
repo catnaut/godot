@@ -110,6 +110,15 @@ integer from 1 through 3600; it defaults to 60. The gate can be combined with
 either `--gpu-offscreen` or `--display-driver macos-offscreen`, but the timeout
 option is invalid without a gate path. The gate is disabled by default.
 
+The macOS entry point performs a deliberately narrow preliminary scan before
+the complete engine argument parser runs, because it must choose the
+windowless OS implementation before any `NSApplication` can be constructed.
+Pass engine options before the `--` or `++` argument delimiter, and pass each
+option that takes a value as a separate option/value pair. In particular, do
+not use a value beginning with `-`: the preliminary scan treats such a token
+as another engine option. Values for the two startup-gate options are skipped
+by this scan and are validated authoritatively by `Main::setup()`.
+
 This admission gate is macOS GPU-offscreen-only. The lock's immediate
 directory must be owned by the current user with mode `0700`; an existing lock
 file must be a single-link regular file owned by that user with mode `0600`.

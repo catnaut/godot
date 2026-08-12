@@ -1769,8 +1769,9 @@
 			<description>
 				Returns a screenshot of the [param screen]. Returns [code]null[/code] if [param screen] is invalid or the [DisplayServer] fails to capture screenshot.
 				[b]Note:[/b] One of the following constants can be used as [param screen]: [constant SCREEN_OF_MAIN_WINDOW], [constant SCREEN_PRIMARY], [constant SCREEN_WITH_MOUSE_FOCUS], or [constant SCREEN_WITH_KEYBOARD_FOCUS].
+				[b]Note:[/b] When using the [code]macos-offscreen[/code] display driver, this method instead returns a synchronized RGBA8 readback of the logical final compositor output. It returns [code]null[/code] before the first frame has been submitted. This does not capture the physical display and does not require the macOS "Screen Recording" permission.
 				[b]Note:[/b] This method is implemented on Linux (X11, excluding XWayland), macOS, and Windows. On other platforms, this method always returns [code]null[/code].
-				[b]Note:[/b] On macOS, this method requires the "Screen Recording" permission. If permission is not granted, this method returns a screenshot that will not include other application windows or OS elements not related to the application.
+				[b]Note:[/b] With the regular macOS display driver, this method keeps its physical-screen screenshot semantics and requires the "Screen Recording" permission. If permission is not granted, this method returns a screenshot that will not include other application windows or OS elements not related to the application.
 			</description>
 		</method>
 		<method name="screen_get_image_rect" qualifiers="const">
