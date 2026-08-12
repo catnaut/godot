@@ -30,6 +30,8 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <libproc.h>
+#include <sys/proc.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -258,12 +260,28 @@ int main(int argc, char **argv) {
 				break;
 			}
 
-			// The supervising runner polls and reaps the child. Once the PID no
-			// longer exists, no later window or activation event can be observed.
-			// Ending here avoids forcing a successful short-lived fixture to wait
-			// for the full probe timeout.
-			errno = 0;
-			if (kill(options.pid, 0) != 0 && errno == ESRCH) {
+			// The supervising runner waits for this probe before reaping the child,
+			// so kill(pid, 0) continues to succeed while a short-lived child is a
+			// zombie. Public libproc BSD info distinguishes that state without
+			// mutating or reaping the process.
+			struct proc_bsdinfo process_info;
+			const int process_info_bytes = proc_pidinfo(options.pid, PROC_PIDTBSDINFO, 0, &process_info, sizeof(process_info));
+			if (process_info_bytes != static_cast<int>(sizeof(process_info))) {
+				errno = 0;
+				if (kill(options.pid, 0) != 0 && errno == ESRCH) {
+					stop_reason = "pid_exited";
+					break;
+				}
+				// proc_pidinfo returns zero without setting errno after the process
+				// has exited, including while its parent still holds a zombie entry.
+				if (process_info_bytes == 0) {
+					stop_reason = "pid_exited";
+					break;
+				}
+				query_failed = true;
+				stop_reason = "process_query_error";
+				break;
+			} else if (process_info.pbi_status == SZOMB) {
 				stop_reason = "pid_exited";
 				break;
 			}
