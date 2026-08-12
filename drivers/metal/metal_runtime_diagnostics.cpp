@@ -473,26 +473,26 @@ size_t MetalRuntimeDiagnostics::format_json(const Snapshot &p_snapshot, char *p_
 
 	size_t offset = 0;
 	if (!append_format(p_buffer, p_buffer_size, offset,
-			"{\"schema\":\"%s\",\"context_status\":\"%s\",\"gpu_offscreen_mode\":%s,\"process_activation_policy\":\"%s\",\"process_qos_class\":\"%s\",\"process_nice\":%" PRId32 ",\"process_qos_relative_priority\":%" PRId32,
-			SCHEMA,
-			context_status(p_snapshot),
-			p_snapshot.gpu_offscreen_mode ? "true" : "false",
-			activation_policy_name(p_snapshot.process_activation_policy),
-			qos_class_name(p_snapshot.process_qos_class),
-			p_snapshot.process_nice,
-			p_snapshot.process_qos_relative_priority)) {
+				"{\"schema\":\"%s\",\"context_status\":\"%s\",\"gpu_offscreen_mode\":%s,\"process_activation_policy\":\"%s\",\"process_qos_class\":\"%s\",\"process_nice\":%" PRId32 ",\"process_qos_relative_priority\":%" PRId32,
+				SCHEMA,
+				context_status(p_snapshot),
+				p_snapshot.gpu_offscreen_mode ? "true" : "false",
+				activation_policy_name(p_snapshot.process_activation_policy),
+				qos_class_name(p_snapshot.process_qos_class),
+				p_snapshot.process_nice,
+				p_snapshot.process_qos_relative_priority)) {
 		return 0;
 	}
 
 	for (uint32_t i = 0; i < COUNTER_MAX; i++) {
 		if (!append_format(p_buffer, p_buffer_size, offset,
-				",\"%s\":%" PRIu64, counter_name(static_cast<Counter>(i)), p_snapshot.counters[i])) {
+					",\"%s\":%" PRIu64, counter_name(static_cast<Counter>(i)), p_snapshot.counters[i])) {
 			return 0;
 		}
 	}
 	for (uint32_t i = 0; i < GAUGE_MAX; i++) {
 		if (!append_format(p_buffer, p_buffer_size, offset,
-				",\"%s\":%" PRIu64, gauge_name(static_cast<Gauge>(i)), p_snapshot.gauges[i])) {
+					",\"%s\":%" PRIu64, gauge_name(static_cast<Gauge>(i)), p_snapshot.gauges[i])) {
 			return 0;
 		}
 	}

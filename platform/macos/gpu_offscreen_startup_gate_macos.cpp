@@ -32,16 +32,17 @@
 
 #include "core/error/error_macros.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <fcntl.h>
 #include <memory>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 
 struct MacOSGPUOffscreenStartupGate::LeaseState {
 	mutable std::mutex mutex;

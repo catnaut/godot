@@ -34,10 +34,11 @@
 #include "core/string/ustring.h"
 #include "drivers/metal/metal_shader_compile_startup_wave.h"
 
+#include <pthread.h>
+
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
 
 class MacOSGPUOffscreenStartupGate final : public MetalShaderCompileStartupWave {
 	struct LeaseState;
