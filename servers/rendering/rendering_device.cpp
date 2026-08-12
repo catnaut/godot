@@ -5370,7 +5370,10 @@ bool RenderingDevice::_screen_get_validated_offscreen_byte_count(const Size2i &p
 	}
 
 	constexpr uint64_t bytes_per_pixel = 4;
-	if (height > uint64_t(INT64_MAX) / bytes_per_pixel / width) {
+	// RenderingDevice's texture copy layouts and tightly packed readback sizes
+	// are represented as uint32_t. Reject a screen that those paths could not
+	// represent even if Vector<uint8_t> itself has a wider size type.
+	if (height > uint64_t(UINT32_MAX) / bytes_per_pixel / width) {
 		return false;
 	}
 

@@ -99,8 +99,16 @@ TEST_CASE("[RenderingDevice] Texture-backed screen uses the native SDR output co
 	CHECK(byte_count == 123);
 	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(4'096, 2'049), 4'096, 2'048, byte_count));
 
-	// Although each component fits Size2i, the BGRA8 byte count is larger than
-	// the maximum length representable by Vector<uint8_t>.
+	// Metal's maximum 2D texture dimensions remain representable by the uint32_t
+	// byte sizes used by RenderingDevice texture copy and readback paths.
+	CHECK(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(16'384, 16'384), 16'384, 16'384, byte_count));
+	CHECK(byte_count == uint64_t(16'384) * 16'384 * 4);
+
+	// Although each component fits Size2i, this BGRA8 image is one byte-count
+	// unit beyond what RenderingDevice's texture readback path can represent.
+	byte_count = 456;
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(32'768, 32'768), 32'768, 32'768, byte_count));
+	CHECK(byte_count == 456);
 	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(INT32_MAX, INT32_MAX), INT32_MAX, INT32_MAX, byte_count));
 
 	CHECK(TestRenderingDeviceScreenAccess::format() == RenderingDevice::DATA_FORMAT_B8G8R8A8_UNORM);
