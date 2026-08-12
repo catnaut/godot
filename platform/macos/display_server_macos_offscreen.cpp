@@ -167,10 +167,18 @@ Vector<String> DisplayServerMacOSOffscreen::get_rendering_drivers_func() {
 	return drivers;
 }
 
-void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+bool DisplayServerMacOSOffscreen::is_available() {
 #if defined(RD_ENABLED) && defined(METAL_ENABLED)
-	register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+	return true;
+#else
+	return false;
 #endif
+}
+
+void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+	if (is_available()) {
+		register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+	}
 }
 
 Point2i DisplayServerMacOSOffscreen::screen_get_position(int p_screen) const {

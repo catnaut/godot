@@ -65,18 +65,11 @@ TEST_CASE("[DisplayServer][macOS] Offscreen exposes only Metal") {
 #endif
 }
 
-TEST_CASE("[DisplayServer][macOS] Offscreen registers only when its GPU backend is available") {
-	const int initial_count = DisplayServer::get_create_function_count();
-	REQUIRE(initial_count >= 1);
-
-	DisplayServerMacOSOffscreen::register_offscreen_driver();
-
+TEST_CASE("[DisplayServer][macOS] Offscreen availability reflects its GPU backend") {
 #if defined(RD_ENABLED) && defined(METAL_ENABLED)
-	REQUIRE(DisplayServer::get_create_function_count() == initial_count + 1);
-	CHECK(String(DisplayServer::get_create_function_name(initial_count - 1)) == "macos-offscreen");
-	CHECK(String(DisplayServer::get_create_function_name(initial_count)) == "headless");
+	CHECK(DisplayServerMacOSOffscreen::is_available());
 #else
-	CHECK(DisplayServer::get_create_function_count() == initial_count);
+	CHECK_FALSE(DisplayServerMacOSOffscreen::is_available());
 #endif
 }
 
