@@ -1349,7 +1349,8 @@ private:
 	HashMap<DisplayServerEnums::WindowID, ScreenOutput> screen_outputs;
 
 	uint32_t _get_swap_chain_desired_count() const;
-	static bool _screen_is_valid_offscreen_size(const Size2i &p_size);
+	static bool _screen_get_validated_offscreen_byte_count(const Size2i &p_size, uint64_t p_max_width, uint64_t p_max_height, uint64_t &r_byte_count);
+	bool _screen_validate_offscreen_size(const Size2i &p_size, uint64_t *r_byte_count = nullptr) const;
 	static DataFormat _screen_get_offscreen_format();
 	static ColorSpace _screen_get_offscreen_color_space();
 	static BitField<TextureUsageBits> _screen_get_offscreen_texture_usage();

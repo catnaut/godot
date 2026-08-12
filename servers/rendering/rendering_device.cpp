@@ -5358,8 +5358,38 @@ uint32_t RenderingDevice::_get_swap_chain_desired_count() const {
 	return MAX(2U, uint32_t(GLOBAL_GET_CACHED(uint32_t, "rendering/rendering_device/vsync/swapchain_image_count")));
 }
 
-bool RenderingDevice::_screen_is_valid_offscreen_size(const Size2i &p_size) {
-	return p_size.x > 0 && p_size.y > 0;
+bool RenderingDevice::_screen_get_validated_offscreen_byte_count(const Size2i &p_size, uint64_t p_max_width, uint64_t p_max_height, uint64_t &r_byte_count) {
+	if (p_size.x <= 0 || p_size.y <= 0) {
+		return false;
+	}
+
+	const uint64_t width = p_size.x;
+	const uint64_t height = p_size.y;
+	if (width > p_max_width || height > p_max_height) {
+		return false;
+	}
+
+	constexpr uint64_t bytes_per_pixel = 4;
+	if (height > uint64_t(INT64_MAX) / bytes_per_pixel / width) {
+		return false;
+	}
+
+	r_byte_count = width * height * bytes_per_pixel;
+	return true;
+}
+
+bool RenderingDevice::_screen_validate_offscreen_size(const Size2i &p_size, uint64_t *r_byte_count) const {
+	const uint64_t max_texture_size = driver->limit_get(LIMIT_MAX_TEXTURE_SIZE_2D);
+	const uint64_t max_width = MIN(max_texture_size, driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH));
+	const uint64_t max_height = MIN(max_texture_size, driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT));
+	uint64_t byte_count = 0;
+	if (!_screen_get_validated_offscreen_byte_count(p_size, max_width, max_height, byte_count)) {
+		return false;
+	}
+	if (r_byte_count != nullptr) {
+		*r_byte_count = byte_count;
+	}
+	return true;
 }
 
 RenderingDevice::DataFormat RenderingDevice::_screen_get_offscreen_format() {
@@ -5389,7 +5419,7 @@ uint32_t RenderingDevice::_screen_remove_swap_chain_from_present_list(LocalVecto
 }
 
 Error RenderingDevice::_screen_allocate_offscreen_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer) {
-	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size must be positive.");
+	ERR_FAIL_COND_V_MSG(!_screen_validate_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size exceeds the RenderingDevice limits or has an invalid byte count.");
 
 	const BitField<TextureUsageBits> usage = _screen_get_offscreen_texture_usage();
 	const DataFormat format = _screen_get_offscreen_format();
@@ -5480,7 +5510,7 @@ Error RenderingDevice::screen_resize(DisplayServerEnums::WindowID p_screen, cons
 	HashMap<DisplayServerEnums::WindowID, ScreenOutput>::Iterator it = screen_outputs.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_outputs.end(), ERR_DOES_NOT_EXIST, "Screen output was never created.");
 	ERR_FAIL_COND_V_MSG(it->value.type != ScreenOutput::Type::TEXTURE_OFFSCREEN, ERR_UNAVAILABLE, "Only texture-backed screen outputs can be explicitly resized.");
-	ERR_FAIL_COND_V_MSG(!_screen_is_valid_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size must be positive.");
+	ERR_FAIL_COND_V_MSG(!_screen_validate_offscreen_size(p_size), ERR_INVALID_PARAMETER, "Offscreen screen size exceeds the RenderingDevice limits or has an invalid byte count.");
 
 	if (it->value.size == p_size) {
 		return OK;
@@ -5713,13 +5743,15 @@ Ref<Image> RenderingDevice::screen_get_output_image(DisplayServerEnums::WindowID
 	ERR_FAIL_COND_V_MSG(it->value.frame_sequence == 0, Ref<Image>(), "The offscreen screen output has not completed a frame yet.");
 
 	const Size2i size = it->value.size;
+	uint64_t expected_byte_count = 0;
+	ERR_FAIL_COND_V_MSG(!_screen_validate_offscreen_size(size, &expected_byte_count), Ref<Image>(), "Offscreen screen output dimensions or byte count are invalid.");
 	Vector<uint8_t> rgba8 = texture_get_data(it->value.texture, 0);
-	ERR_FAIL_COND_V_MSG(rgba8.size() != size.x * size.y * 4, Ref<Image>(), "Offscreen screen readback returned an unexpected byte count.");
+	ERR_FAIL_COND_V_MSG(uint64_t(rgba8.size()) != expected_byte_count, Ref<Image>(), "Offscreen screen readback returned an unexpected byte count.");
 
 	// The parity target intentionally uses native Metal's BGRA8 screen format;
 	// normalize it for Godot Image's RGBA8 contract.
 	uint8_t *bytes = rgba8.ptrw();
-	for (int64_t i = 0; i < int64_t(size.x) * size.y; i++) {
+	for (uint64_t i = 0; i < expected_byte_count / 4; i++) {
 		SWAP(bytes[i * 4], bytes[i * 4 + 2]);
 	}
 

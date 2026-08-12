@@ -33,8 +33,8 @@
 TEST_FORCE_LINK(test_rendering_device)
 
 struct TestRenderingDeviceScreenAccess {
-	static bool is_valid_size(const Size2i &p_size) {
-		return RenderingDevice::_screen_is_valid_offscreen_size(p_size);
+	static bool get_validated_byte_count(const Size2i &p_size, uint64_t p_max_width, uint64_t p_max_height, uint64_t &r_byte_count) {
+		return RenderingDevice::_screen_get_validated_offscreen_byte_count(p_size, p_max_width, p_max_height, r_byte_count);
 	}
 
 	static RenderingDevice::DataFormat format() {
@@ -75,10 +75,25 @@ TEST_CASE("[RenderingDevice] Main role does not require a present surface") {
 }
 
 TEST_CASE("[RenderingDevice] Texture-backed screen uses the native SDR output contract") {
-	CHECK(TestRenderingDeviceScreenAccess::is_valid_size(Size2i(1, 1)));
-	CHECK(TestRenderingDeviceScreenAccess::is_valid_size(Size2i(640, 360)));
-	CHECK_FALSE(TestRenderingDeviceScreenAccess::is_valid_size(Size2i(0, 360)));
-	CHECK_FALSE(TestRenderingDeviceScreenAccess::is_valid_size(Size2i(640, 0)));
+	uint64_t byte_count = 0;
+	CHECK(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(1, 1), 16'384, 16'384, byte_count));
+	CHECK(byte_count == 4);
+	CHECK(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(640, 360), 16'384, 16'384, byte_count));
+	CHECK(byte_count == 640 * 360 * 4);
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(0, 360), 16'384, 16'384, byte_count));
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(640, 0), 16'384, 16'384, byte_count));
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(-1, 360), 16'384, 16'384, byte_count));
+
+	CHECK(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(4'096, 2'048), 4'096, 2'048, byte_count));
+	CHECK(byte_count == uint64_t(4'096) * 2'048 * 4);
+	byte_count = 123;
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(4'097, 2'048), 4'096, 2'048, byte_count));
+	CHECK(byte_count == 123);
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(4'096, 2'049), 4'096, 2'048, byte_count));
+
+	// Although each component fits Size2i, the BGRA8 byte count is larger than
+	// the maximum length representable by Vector<uint8_t>.
+	CHECK_FALSE(TestRenderingDeviceScreenAccess::get_validated_byte_count(Size2i(INT32_MAX, INT32_MAX), INT32_MAX, INT32_MAX, byte_count));
 
 	CHECK(TestRenderingDeviceScreenAccess::format() == RenderingDevice::DATA_FORMAT_B8G8R8A8_UNORM);
 	CHECK(TestRenderingDeviceScreenAccess::color_space() == RenderingDevice::COLOR_SPACE_REC709_NONLINEAR_SRGB);
