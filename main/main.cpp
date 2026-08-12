@@ -87,8 +87,11 @@
 #include "modules/register_module_types.h"
 #include "platform/register_platform_apis.h"
 
-#if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
+#ifdef MACOS_ENABLED
+#include "platform/macos/gpu_offscreen_cli_macos.h"
+#ifdef THREADS_ENABLED
 #include "platform/macos/gpu_offscreen_startup_gate_macos.h"
+#endif
 #endif
 
 // 2D
@@ -1593,7 +1596,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 		} else if (arg == "--gpu-offscreen-startup-gate") {
 #if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
-			if (N) {
+			if (N && MacOSGPUOffscreenCLI::has_option_value(N->get())) {
 				macos_gpu_offscreen_startup_gate_path = N->get();
 				N = N->next();
 				if (!macos_gpu_offscreen_startup_gate_path.begins_with("/")) {
@@ -1613,7 +1616,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 		} else if (arg == "--gpu-offscreen-startup-gate-timeout") {
 #if defined(MACOS_ENABLED) && defined(THREADS_ENABLED)
-			if (N) {
+			if (N && MacOSGPUOffscreenCLI::has_option_value(N->get())) {
 				const String timeout_argument = N->get();
 				N = N->next();
 				const int64_t timeout_seconds = timeout_argument.to_int();

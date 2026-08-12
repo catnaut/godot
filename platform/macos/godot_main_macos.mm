@@ -33,6 +33,7 @@
 
 #include "core/profiling/profiling.h"
 #include "main/main.h"
+#include "platform/macos/gpu_offscreen_cli_macos.h"
 
 #if defined(METAL_ENABLED)
 #include "drivers/metal/metal_runtime_diagnostics.h"
@@ -80,6 +81,7 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 	const char *requested_rendering_method = nullptr;
 	const char *requested_xr_mode = nullptr;
 	bool parsing_engine_arguments = true;
+	bool skip_gpu_offscreen_gate_value = false;
 
 	for (int i = 0; i < argc; i++) {
 		if (strcmp("-NSDocumentRevisionsDebugMode", argv[i]) == 0) {
@@ -96,13 +98,17 @@ __attribute__((visibility("default"))) int main(int argc, char **argv) {
 			continue;
 		}
 
-		if (parsing_engine_arguments) {
+		if (parsing_engine_arguments && skip_gpu_offscreen_gate_value) {
+			skip_gpu_offscreen_gate_value = false;
+		} else if (parsing_engine_arguments) {
 			if (strcmp(OS_MacOS::gpu_offscreen_arg, argv[i]) == 0) {
 				is_gpu_offscreen = true;
 			} else if (strcmp("--gpu-offscreen-startup-gate", argv[i]) == 0) {
 				has_gpu_offscreen_startup_gate = true;
+				skip_gpu_offscreen_gate_value = i < argc - 1 && MacOSGPUOffscreenCLI::has_option_value(argv[i + 1]);
 			} else if (strcmp("--gpu-offscreen-startup-gate-timeout", argv[i]) == 0) {
 				has_gpu_offscreen_startup_gate_timeout = true;
+				skip_gpu_offscreen_gate_value = i < argc - 1 && MacOSGPUOffscreenCLI::has_option_value(argv[i + 1]);
 			} else if (strcmp("--headless", argv[i]) == 0) {
 				has_explicit_headless = true;
 			} else if (strcmp("--embedded", argv[i]) == 0) {

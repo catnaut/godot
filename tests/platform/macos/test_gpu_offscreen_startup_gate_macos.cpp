@@ -35,6 +35,7 @@ TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
+#include "platform/macos/gpu_offscreen_cli_macos.h"
 #include "platform/macos/gpu_offscreen_startup_gate_macos.h"
 
 #include <fcntl.h>
@@ -43,6 +44,16 @@ TEST_FORCE_LINK(test_gpu_offscreen_startup_gate_macos)
 #include <unistd.h>
 
 namespace TestMacOSGPUOffscreenStartupGate {
+
+TEST_CASE("[macOS][Metal] GPU offscreen startup gate options do not consume flags as values") {
+	CHECK(MacOSGPUOffscreenCLI::has_option_value("/private/tmp/godot-offscreen/startup.lock"));
+	CHECK(MacOSGPUOffscreenCLI::has_option_value(String("60")));
+	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value(static_cast<const char *>(nullptr)));
+	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value(""));
+	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value("--gpu-offscreen"));
+	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value(String("--version")));
+	CHECK_FALSE(MacOSGPUOffscreenCLI::has_option_value("++"));
+}
 
 class ScopedPrivateDirectory {
 	Ref<DirAccess> directory;
