@@ -8,9 +8,10 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR=${GODOT_WINDOW_PROBE_BUILD_DIR:-}
 REMOVE_BUILD_DIR=0
 LOCK_DIR=
+LOCK_HELD=0
 
 cleanup() {
-	if [ -n "$LOCK_DIR" ]; then
+	if [ "$LOCK_HELD" -eq 1 ]; then
 		rmdir "$LOCK_DIR" 2>/dev/null || true
 	fi
 	if [ "$REMOVE_BUILD_DIR" -eq 1 ]; then
@@ -62,6 +63,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 	echo "probe build directory is already in use: $BUILD_DIR" >&2
 	exit 2
 fi
+LOCK_HELD=1
 
 CLANG=$(xcrun --find clang++)
 SDK_PATH=$(xcrun --sdk macosx --show-sdk-path)
