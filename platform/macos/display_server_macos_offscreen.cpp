@@ -30,6 +30,14 @@
 
 #include "display_server_macos_offscreen.h"
 
+#if defined(RD_ENABLED)
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/rendering_device.h"
+#if defined(METAL_ENABLED)
+#include "drivers/metal/rendering_context_driver_metal.h"
+#endif
+#endif
+
 Size2i DisplayServerMacOSOffscreen::_sanitize_resolution(const Size2i &p_resolution) {
 	return Size2i(MAX(p_resolution.x, MIN_LOGICAL_DIMENSION), MAX(p_resolution.y, MIN_LOGICAL_DIMENSION));
 }
@@ -38,8 +46,57 @@ bool DisplayServerMacOSOffscreen::_is_main_window(DisplayServerEnums::WindowID p
 	return p_window == DisplayServerEnums::MAIN_WINDOW_ID;
 }
 
-Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &) {
+Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &p_rendering_driver) {
+#if !defined(RD_ENABLED) || !defined(METAL_ENABLED)
 	return ERR_UNAVAILABLE;
+#else
+	ERR_FAIL_COND_V(p_rendering_driver != "metal", ERR_INVALID_PARAMETER);
+
+	rendering_context = memnew(RenderingContextDriverMetal);
+	Error err = rendering_context->initialize();
+	if (err != OK) {
+		ERR_PRINT("Could not initialize Metal for macOS GPU offscreen mode.");
+		_finalize_rendering();
+		return err;
+	}
+
+	rendering_device = memnew(RenderingDevice);
+	err = rendering_device->initialize(rendering_context, RenderingDevice::InitializationOptions::make_main_device());
+	if (err != OK) {
+		ERR_PRINT("Could not initialize the surface-less main RenderingDevice for macOS GPU offscreen mode.");
+		_finalize_rendering();
+		return err;
+	}
+
+	err = rendering_device->screen_create_offscreen(DisplayServerEnums::MAIN_WINDOW_ID, logical_size);
+	if (err != OK) {
+		ERR_PRINT("Could not create the texture-backed output for macOS GPU offscreen mode.");
+		_finalize_rendering();
+		return err;
+	}
+
+	// RenderingServerDefault constructs the compositor after this factory
+	// returns, matching the normal Metal initialization order.
+	RendererCompositorRD::make_current();
+	print_verbose(vformat("macOS GPU offscreen renderer: %s device '%s', %d queued frames, %dx%d texture output, no native surface.", rendering_device->get_device_api_name(), rendering_device->get_device_name(), rendering_device->get_frame_delay(), logical_size.x, logical_size.y));
+	return OK;
+#endif
+}
+
+void DisplayServerMacOSOffscreen::_finalize_rendering() {
+#if defined(RD_ENABLED)
+	// The device owns resources created from the context and must die first on
+	// normal shutdown as well as every partially initialized error path.
+	if (rendering_device) {
+		memdelete(rendering_device);
+		rendering_device = nullptr;
+	}
+
+	if (rendering_context) {
+		memdelete(rendering_context);
+		rendering_context = nullptr;
+	}
+#endif
 }
 
 DisplayServerMacOSOffscreen::DisplayServerMacOSOffscreen(const Size2i &p_resolution) :
@@ -47,6 +104,7 @@ DisplayServerMacOSOffscreen::DisplayServerMacOSOffscreen(const Size2i &p_resolut
 }
 
 DisplayServerMacOSOffscreen::~DisplayServerMacOSOffscreen() {
+	_finalize_rendering();
 }
 
 DisplayServer *DisplayServerMacOSOffscreen::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Vector2i *p_position, const Vector2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
@@ -78,7 +136,7 @@ DisplayServer *DisplayServerMacOSOffscreen::create_func(const String &p_renderin
 	DisplayServerMacOSOffscreen *display_server = memnew(DisplayServerMacOSOffscreen(p_resolution));
 	r_error = display_server->_initialize_rendering(p_rendering_driver);
 	if (r_error != OK) {
-		ERR_PRINT("The macos-offscreen display server is not yet connected to its surface-less Metal renderer.");
+		ERR_PRINT("The macos-offscreen display server could not initialize its surface-less Metal renderer.");
 		memdelete(display_server);
 		return nullptr;
 	}
