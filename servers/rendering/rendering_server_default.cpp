@@ -67,6 +67,40 @@ void RenderingServerDefault::_free(RID p_rid) {
 	}
 }
 
+Error RenderingServerDefault::_screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	RenderingDevice *rendering_device = RenderingDevice::get_singleton();
+	ERR_FAIL_NULL_V(rendering_device, ERR_UNAVAILABLE);
+	return rendering_device->screen_resize(p_screen, p_size);
+}
+
+Ref<Image> RenderingServerDefault::_screen_get_output_image(DisplayServerEnums::WindowID p_screen) {
+	RenderingDevice *rendering_device = RenderingDevice::get_singleton();
+	ERR_FAIL_NULL_V(rendering_device, Ref<Image>());
+	return rendering_device->screen_get_output_image(p_screen);
+}
+
+Error RenderingServerDefault::screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		return _screen_resize(p_screen, p_size);
+	}
+
+	Error result = ERR_UNAVAILABLE;
+	command_queue.push_and_ret(this, &RenderingServerDefault::_screen_resize, &result, p_screen, p_size);
+	return result;
+}
+
+Ref<Image> RenderingServerDefault::screen_get_output_image(DisplayServerEnums::WindowID p_screen) {
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		return _screen_get_output_image(p_screen);
+	}
+
+	Ref<Image> result;
+	command_queue.push_and_ret(this, &RenderingServerDefault::_screen_get_output_image, &result, p_screen);
+	return result;
+}
+
 /* EVENT QUEUING */
 
 void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_callable) {

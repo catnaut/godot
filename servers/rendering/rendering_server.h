@@ -1037,6 +1037,11 @@ public:
 	RenderingDevice *get_rendering_device() const;
 	RenderingDevice *create_local_rendering_device() const;
 
+	// Internal screen-output operations used by DisplayServer implementations.
+	// Implementations marshal these calls to the render thread.
+	virtual Error screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) = 0;
+	virtual Ref<Image> screen_get_output_image(DisplayServerEnums::WindowID p_screen) = 0;
+
 	bool is_render_loop_enabled() const;
 	void set_render_loop_enabled(bool p_enabled);
 

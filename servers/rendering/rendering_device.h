@@ -63,11 +63,13 @@ class RDAccelerationStructureGeometry;
 class RDAccelerationStructureInstance;
 class RDPipelineShader;
 class RDHitGroup;
+class Image;
 
 class RenderingDevice : public RenderingDeviceCommons {
 	GDCLASS(RenderingDevice, Object)
 
 	_THREAD_SAFE_CLASS_
+	friend struct TestRenderingDeviceScreenAccess;
 
 private:
 	Thread::ID render_thread_id;
@@ -1321,13 +1323,43 @@ private:
 	/****************/
 	/**** SCREEN ****/
 	/****************/
+	struct TextureScreen {
+		Size2i size;
+		RID texture;
+		RID framebuffer;
+		DataFormat format = DATA_FORMAT_MAX;
+		ColorSpace color_space = COLOR_SPACE_MAX;
+		float hdr_reference_luminance = 200.0f;
+		float hdr_linear_luminance_scale = 200.0f;
+		float output_max_linear_value = 1.0f;
+		uint64_t frame_sequence = 0;
+	};
+
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID> screen_swap_chains;
 	HashMap<DisplayServerEnums::WindowID, RDD::FramebufferID> screen_framebuffers;
+	HashMap<DisplayServerEnums::WindowID, TextureScreen> texture_screens;
 
 	uint32_t _get_swap_chain_desired_count() const;
+	static bool _screen_get_validated_texture_byte_count(const Size2i &p_size, uint64_t p_max_width, uint64_t p_max_height, uint64_t &r_byte_count);
+	bool _screen_validate_texture_size(const Size2i &p_size, uint64_t *r_byte_count = nullptr) const;
+	static DataFormat _screen_get_texture_format();
+	static ColorSpace _screen_get_texture_color_space();
+	static BitField<TextureUsageBits> _screen_get_texture_usage();
+	static bool _screen_add_completed_texture_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen);
+	static uint32_t _screen_remove_swap_chain_from_present_list(LocalVector<RDD::SwapChainID> &r_present_list, RDD::SwapChainID p_swap_chain);
+	Error _screen_allocate_texture_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer);
+	void _screen_release_texture_resources(RID p_framebuffer, RID p_texture);
 
 public:
 	Error screen_create(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
+	// Creates an internal BGRA8 SDR output texture and framebuffer without a
+	// native presentation surface. These methods are internal C++ renderer APIs
+	// and are intentionally not exposed through ClassDB.
+	Error screen_create_offscreen(DisplayServerEnums::WindowID p_screen, const Size2i &p_size);
+	// A successful resize replaces the internal resources and resets output
+	// availability until another completed draw pass is submitted. A failed
+	// resize leaves the current resources and output generation intact.
+	Error screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size);
 	Error screen_prepare_for_drawing(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 	int screen_get_width(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
@@ -1335,6 +1367,12 @@ public:
 	FramebufferFormatID screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	ColorSpace screen_get_color_space(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	bool screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	float screen_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	float screen_get_hdr_output_linear_luminance_scale(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	float screen_get_output_max_linear_value(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	// Synchronously waits for GPU readback. Returns an empty Ref until a final
+	// draw pass for this screen has ended and the containing frame is submitted.
+	Ref<Image> screen_get_output_image(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 	Error screen_free(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 
 private:
@@ -1460,6 +1498,8 @@ private:
 	struct DrawList {
 		Rect2i viewport;
 		bool active = false;
+		// Set only for the final pass of a texture-backed screen.
+		DisplayServerEnums::WindowID texture_screen = DisplayServerEnums::INVALID_WINDOW_ID;
 
 		struct SetState {
 			uint32_t pipeline_expected_format = 0;
@@ -1841,6 +1881,9 @@ private:
 
 		// Swap chains prepared for drawing during the frame that must be presented.
 		LocalVector<RDD::SwapChainID> swap_chains_to_present;
+
+		// Texture screens with a completed final draw pass in this frame.
+		LocalVector<DisplayServerEnums::WindowID> texture_screens_written;
 
 		// Semaphores the transfer workers can use to wait before rendering the frame.
 		// This must have the same size of the transfer worker pool.

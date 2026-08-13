@@ -35,6 +35,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/io/image.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -5386,8 +5387,124 @@ uint32_t RenderingDevice::_get_swap_chain_desired_count() const {
 	return MAX(2U, uint32_t(GLOBAL_GET_CACHED(uint32_t, "rendering/rendering_device/vsync/swapchain_image_count")));
 }
 
+bool RenderingDevice::_screen_get_validated_texture_byte_count(const Size2i &p_size, uint64_t p_max_width, uint64_t p_max_height, uint64_t &r_byte_count) {
+	if (p_size.x <= 0 || p_size.y <= 0) {
+		return false;
+	}
+
+	const uint64_t width = p_size.x;
+	const uint64_t height = p_size.y;
+	if (width > p_max_width || height > p_max_height) {
+		return false;
+	}
+
+	constexpr uint64_t bytes_per_pixel = 4;
+	// RenderingDevice's texture readback path stores copy buffer and tightly
+	// packed image sizes in uint32_t values.
+	if (height > uint64_t(UINT32_MAX) / bytes_per_pixel / width) {
+		return false;
+	}
+
+	r_byte_count = width * height * bytes_per_pixel;
+	return true;
+}
+
+bool RenderingDevice::_screen_validate_texture_size(const Size2i &p_size, uint64_t *r_byte_count) const {
+	const uint64_t max_texture_size = driver->limit_get(LIMIT_MAX_TEXTURE_SIZE_2D);
+	const uint64_t max_width = MIN(max_texture_size, driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH));
+	const uint64_t max_height = MIN(max_texture_size, driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT));
+	uint64_t byte_count = 0;
+	if (!_screen_get_validated_texture_byte_count(p_size, max_width, max_height, byte_count)) {
+		return false;
+	}
+	if (r_byte_count != nullptr) {
+		*r_byte_count = byte_count;
+	}
+	return true;
+}
+
+RenderingDevice::DataFormat RenderingDevice::_screen_get_texture_format() {
+	return DATA_FORMAT_B8G8R8A8_UNORM;
+}
+
+RenderingDevice::ColorSpace RenderingDevice::_screen_get_texture_color_space() {
+	return COLOR_SPACE_REC709_NONLINEAR_SRGB;
+}
+
+BitField<RenderingDevice::TextureUsageBits> RenderingDevice::_screen_get_texture_usage() {
+	return TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+}
+
+bool RenderingDevice::_screen_add_completed_texture_screen(LocalVector<DisplayServerEnums::WindowID> &r_completed_screens, DisplayServerEnums::WindowID p_screen) {
+	if (p_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		return false;
+	}
+	for (DisplayServerEnums::WindowID screen : r_completed_screens) {
+		if (screen == p_screen) {
+			return false;
+		}
+	}
+	r_completed_screens.push_back(p_screen);
+	return true;
+}
+
+uint32_t RenderingDevice::_screen_remove_swap_chain_from_present_list(LocalVector<RDD::SwapChainID> &r_present_list, RDD::SwapChainID p_swap_chain) {
+	uint32_t removed = 0;
+	uint32_t index = 0;
+	while (index < r_present_list.size()) {
+		if (r_present_list[index] == p_swap_chain) {
+			r_present_list.remove_at(index);
+			removed++;
+		} else {
+			index++;
+		}
+	}
+	return removed;
+}
+
+Error RenderingDevice::_screen_allocate_texture_resources(const Size2i &p_size, RID &r_texture, RID &r_framebuffer) {
+	ERR_FAIL_COND_V_MSG(!_screen_validate_texture_size(p_size), ERR_INVALID_PARAMETER, "Texture screen size exceeds the RenderingDevice limits or has an invalid byte count.");
+
+	const BitField<TextureUsageBits> usage = _screen_get_texture_usage();
+	const DataFormat format = _screen_get_texture_format();
+	ERR_FAIL_COND_V_MSG(!texture_is_format_supported_for_usage(format, usage), ERR_UNAVAILABLE, "BGRA8 color-attachment readback textures are not supported by this RenderingDevice.");
+
+	TextureFormat texture_format;
+	texture_format.format = format;
+	texture_format.width = p_size.x;
+	texture_format.height = p_size.y;
+	texture_format.usage_bits = usage;
+
+	r_texture = texture_create(texture_format, TextureView());
+	if (r_texture.is_null()) {
+		return ERR_CANT_CREATE;
+	}
+
+	r_framebuffer = framebuffer_create(Vector<RID>({ r_texture }));
+	if (r_framebuffer.is_null()) {
+		free_rid(r_texture);
+		r_texture = RID();
+		return ERR_CANT_CREATE;
+	}
+
+	return OK;
+}
+
+void RenderingDevice::_screen_release_texture_resources(RID p_framebuffer, RID p_texture) {
+	// Framebuffers depend on their attachment textures and must be released first.
+	if (p_framebuffer.is_valid()) {
+		free_rid(p_framebuffer);
+	}
+	if (p_texture.is_valid()) {
+		free_rid(p_texture);
+	}
+}
+
 Error RenderingDevice::screen_create(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "Invalid screen ID.");
+	ERR_FAIL_COND_V_MSG(texture_screens.has(p_screen), ERR_CANT_CREATE, "A texture screen was already created for this screen ID.");
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, ERR_CANT_CREATE, "A surface was not created for the screen.");
@@ -5403,8 +5520,73 @@ Error RenderingDevice::screen_create(DisplayServerEnums::WindowID p_screen) {
 	return OK;
 }
 
+Error RenderingDevice::screen_create_offscreen(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "Invalid screen ID.");
+	ERR_FAIL_COND_V_MSG(screen_swap_chains.has(p_screen) || texture_screens.has(p_screen), ERR_CANT_CREATE, "A screen output was already created for this screen ID.");
+
+	RID texture;
+	RID framebuffer;
+	const Error err = _screen_allocate_texture_resources(p_size, texture, framebuffer);
+	if (err != OK) {
+		return err;
+	}
+
+	TextureScreen output;
+	output.size = p_size;
+	output.texture = texture;
+	output.framebuffer = framebuffer;
+	output.format = _screen_get_texture_format();
+	output.color_space = _screen_get_texture_color_space();
+	texture_screens.insert(p_screen, output);
+
+	return OK;
+}
+
+Error RenderingDevice::screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::Iterator it = texture_screens.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == texture_screens.end(), ERR_UNAVAILABLE, "Only texture-backed screens can be explicitly resized.");
+	ERR_FAIL_COND_V_MSG(!_screen_validate_texture_size(p_size), ERR_INVALID_PARAMETER, "Texture screen size exceeds the RenderingDevice limits or has an invalid byte count.");
+
+	if (it->value.size == p_size) {
+		return OK;
+	}
+
+	// Allocate the replacement before disturbing the current output. A failed
+	// resize therefore leaves the previous texture and framebuffer usable.
+	RID new_texture;
+	RID new_framebuffer;
+	const Error err = _screen_allocate_texture_resources(p_size, new_texture, new_framebuffer);
+	if (err != OK) {
+		return err;
+	}
+
+	_flush_and_stall_for_all_frames();
+
+	const RID old_texture = it->value.texture;
+	const RID old_framebuffer = it->value.framebuffer;
+	it->value.size = p_size;
+	it->value.texture = new_texture;
+	it->value.framebuffer = new_framebuffer;
+	it->value.frame_sequence = 0;
+
+	_screen_release_texture_resources(old_framebuffer, old_texture);
+	return OK;
+}
+
 Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "Invalid screen ID.");
+	if (texture_screens.has(p_screen)) {
+		// Texture screens are ordinary tracked resources. They require neither
+		// native image acquisition nor presentation bookkeeping.
+		return OK;
+	}
 
 	// After submitting work, acquire the swapchain image(s).
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
@@ -5456,6 +5638,12 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 int RenderingDevice::screen_get_width(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.size.x;
+	}
+
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
 	return context->surface_get_width(surface);
@@ -5463,6 +5651,12 @@ int RenderingDevice::screen_get_width(DisplayServerEnums::WindowID p_screen) con
 
 int RenderingDevice::screen_get_height(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.size.y;
+	}
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
@@ -5472,6 +5666,11 @@ int RenderingDevice::screen_get_height(DisplayServerEnums::WindowID p_screen) co
 int RenderingDevice::screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0, "Invalid screen ID.");
+	if (texture_screens.has(p_screen)) {
+		return 0;
+	}
+
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), ERR_CANT_CREATE, "A swap chain was not created for the screen.");
 
@@ -5480,6 +5679,12 @@ int RenderingDevice::screen_get_pre_rotation_degrees(DisplayServerEnums::WindowI
 
 RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, INVALID_ID, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return const_cast<RenderingDevice *>(this)->framebuffer_get_format(texture_it->value.framebuffer);
+	}
 
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
@@ -5499,6 +5704,12 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, COLOR_SPACE_MAX, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.color_space;
+	}
+
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), COLOR_SPACE_MAX, "Screen was never prepared.");
 
@@ -5510,14 +5721,86 @@ RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServe
 bool RenderingDevice::screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, false, "Invalid screen ID.");
+	if (texture_screens.has(p_screen)) {
+		return false;
+	}
+
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), false, "Screen was never prepared.");
 
 	return driver->swap_chain_get_hdr_output_supported(it->value);
 }
 
+float RenderingDevice::screen_get_hdr_output_reference_luminance(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0.0f, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.hdr_reference_luminance;
+	}
+	return context->window_get_hdr_output_reference_luminance(p_screen);
+}
+
+float RenderingDevice::screen_get_hdr_output_linear_luminance_scale(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0.0f, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.hdr_linear_luminance_scale;
+	}
+	return context->window_get_hdr_output_linear_luminance_scale(p_screen);
+}
+
+float RenderingDevice::screen_get_output_max_linear_value(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, 0.0f, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		return texture_it->value.output_max_linear_value;
+	}
+	return context->window_get_output_max_linear_value(p_screen);
+}
+
+Ref<Image> RenderingDevice::screen_get_output_image(DisplayServerEnums::WindowID p_screen) {
+	ERR_RENDER_THREAD_GUARD_V(Ref<Image>());
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, Ref<Image>(), "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator it = texture_screens.find(p_screen);
+	ERR_FAIL_COND_V_MSG(it == texture_screens.end(), Ref<Image>(), "Native presentation screens do not expose an RD output texture.");
+	ERR_FAIL_COND_V_MSG(it->value.frame_sequence == 0, Ref<Image>(), "The texture screen has not submitted a completed draw pass yet.");
+
+	const Size2i size = it->value.size;
+	uint64_t expected_byte_count = 0;
+	ERR_FAIL_COND_V_MSG(!_screen_validate_texture_size(size, &expected_byte_count), Ref<Image>(), "Texture screen dimensions or byte count are invalid.");
+	Vector<uint8_t> rgba8 = texture_get_data(it->value.texture, 0);
+	ERR_FAIL_COND_V_MSG(uint64_t(rgba8.size()) != expected_byte_count, Ref<Image>(), "Texture screen readback returned an unexpected byte count.");
+
+	// Match Image's RGBA8 contract while retaining the native Metal-compatible
+	// BGRA8 format for the final rendering target.
+	uint8_t *bytes = rgba8.ptrw();
+	for (uint64_t i = 0; i < expected_byte_count / 4; i++) {
+		SWAP(bytes[i * 4], bytes[i * 4 + 2]);
+	}
+
+	return Image::create_from_data(size.x, size.y, false, Image::FORMAT_RGBA8, rgba8);
+}
+
 Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
+
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, ERR_INVALID_PARAMETER, "Invalid screen ID.");
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::Iterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		// Finish queued work before releasing the framebuffer and its attachment.
+		_flush_and_stall_for_all_frames();
+		_screen_release_texture_resources(texture_it->value.framebuffer, texture_it->value.texture);
+		texture_screens.remove(texture_it);
+		return OK;
+	}
 
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator it = screen_swap_chains.find(p_screen);
 	ERR_FAIL_COND_V_MSG(it == screen_swap_chains.end(), FAILED, "Screen was never created.");
@@ -5527,6 +5810,11 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 
 	const DisplayServerEnums::WindowID screen = it->key;
 	const RDD::SwapChainID swap_chain = it->value;
+	// A frame submitted with presentation disabled retains its pending list.
+	// Remove every reference before destroying the native swap chain.
+	for (Frame &pending_frame : frames) {
+		_screen_remove_swap_chain_from_present_list(pending_frame.swap_chains_to_present, swap_chain);
+	}
 	driver->swap_chain_free(swap_chain);
 	screen_framebuffers.erase(screen);
 	screen_swap_chains.erase(screen);
@@ -5541,9 +5829,19 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen, const Color &p_clear_color) {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
 
+	ERR_FAIL_COND_V_MSG(p_screen == DisplayServerEnums::INVALID_WINDOW_ID, INVALID_ID, "Invalid screen ID.");
 	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
 	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
 	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one draw/raytracing list can be active at the same time.");
+
+	HashMap<DisplayServerEnums::WindowID, TextureScreen>::ConstIterator texture_it = texture_screens.find(p_screen);
+	if (texture_it != texture_screens.end()) {
+		const DrawListID draw_list_id = draw_list_begin(texture_it->value.framebuffer, DRAW_CLEAR_COLOR_0, Vector<Color>({ p_clear_color }), 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::BLIT_PASS);
+		if (draw_list_id != INVALID_ID) {
+			draw_list.texture_screen = p_screen;
+		}
+		return draw_list_id;
+	}
 
 	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
 	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator sc_it = screen_swap_chains.find(p_screen);
@@ -6378,6 +6676,7 @@ void RenderingDevice::draw_list_end() {
 
 	ERR_FAIL_COND_MSG(!draw_list.active, "Immediate draw list is already inactive.");
 
+	const DisplayServerEnums::WindowID completed_texture_screen = draw_list.texture_screen;
 	draw_graph.add_draw_list_end();
 
 	_draw_list_end();
@@ -6397,6 +6696,8 @@ void RenderingDevice::draw_list_end() {
 	}
 
 	draw_list_bound_textures.clear();
+
+	_screen_add_completed_texture_screen(frames[frame].texture_screens_written, completed_texture_screen);
 }
 
 /***************************/
@@ -8224,6 +8525,14 @@ void RenderingDevice::_execute_frame(bool p_present) {
 	// used, the CPU needs to wait on the work to be completed.
 	frames[frame].fence_signaled = true;
 
+	for (DisplayServerEnums::WindowID screen : frames[frame].texture_screens_written) {
+		HashMap<DisplayServerEnums::WindowID, TextureScreen>::Iterator it = texture_screens.find(screen);
+		if (it != texture_screens.end()) {
+			it->value.frame_sequence++;
+		}
+	}
+	frames[frame].texture_screens_written.clear();
+
 	if (frame_can_present) {
 		if (separate_present_queue) {
 			// Issue the presentation separately if the presentation queue is different from the main queue.
@@ -8918,6 +9227,13 @@ void RenderingDevice::finalize() {
 
 	// Delete everything the graph has created.
 	draw_graph.finalize();
+
+	// Texture-screen resources are owned by the screen abstraction, not by
+	// external callers. Release them before generic RID leak reporting.
+	for (KeyValue<DisplayServerEnums::WindowID, TextureScreen> &it : texture_screens) {
+		_screen_release_texture_resources(it.value.framebuffer, it.value.texture);
+	}
+	texture_screens.clear();
 
 	// Free all resources.
 	_free_rids(render_pipeline_owner, "Pipeline");

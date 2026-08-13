@@ -94,6 +94,8 @@ class RenderingServerDefault : public RenderingServer {
 	void _finish();
 
 	void _free(RID p_rid);
+	Error _screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size);
+	Ref<Image> _screen_get_output_image(DisplayServerEnums::WindowID p_screen);
 
 	void _call_on_render_thread(const Callable &p_callable);
 
@@ -1213,6 +1215,9 @@ public:
 	virtual void finish() override;
 	virtual void tick() override;
 	virtual void pre_draw(bool p_will_draw) override;
+
+	virtual Error screen_resize(DisplayServerEnums::WindowID p_screen, const Size2i &p_size) override;
+	virtual Ref<Image> screen_get_output_image(DisplayServerEnums::WindowID p_screen) override;
 
 	virtual bool is_on_render_thread() override {
 		return Thread::get_caller_id() == server_thread;
