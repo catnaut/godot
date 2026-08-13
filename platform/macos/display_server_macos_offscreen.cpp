@@ -1,0 +1,167 @@
+/**************************************************************************/
+/*  display_server_macos_offscreen.cpp                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "display_server_macos_offscreen.h"
+
+Size2i DisplayServerMacOSOffscreen::_sanitize_resolution(const Size2i &p_resolution) {
+	return Size2i(MAX(p_resolution.x, MIN_LOGICAL_DIMENSION), MAX(p_resolution.y, MIN_LOGICAL_DIMENSION));
+}
+
+bool DisplayServerMacOSOffscreen::_is_main_window(DisplayServerEnums::WindowID p_window) {
+	return p_window == DisplayServerEnums::MAIN_WINDOW_ID;
+}
+
+Error DisplayServerMacOSOffscreen::_initialize_rendering(const String &) {
+	return ERR_UNAVAILABLE;
+}
+
+DisplayServerMacOSOffscreen::DisplayServerMacOSOffscreen(const Size2i &p_resolution) :
+		logical_size(_sanitize_resolution(p_resolution)) {
+}
+
+DisplayServerMacOSOffscreen::~DisplayServerMacOSOffscreen() {
+}
+
+DisplayServer *DisplayServerMacOSOffscreen::create_func(const String &p_rendering_driver, DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, uint32_t p_flags, const Vector2i *p_position, const Vector2i &p_resolution, int p_screen, DisplayServerEnums::Context p_context, int64_t p_parent_window, Error &r_error) {
+	r_error = OK;
+
+	if (p_rendering_driver != "metal") {
+		r_error = ERR_INVALID_PARAMETER;
+		ERR_PRINT(vformat("The macos-offscreen display server requires the Metal rendering driver, got '%s'.", p_rendering_driver));
+		return nullptr;
+	}
+
+	if (p_context != DisplayServerEnums::CONTEXT_ENGINE) {
+		r_error = ERR_UNAVAILABLE;
+		ERR_PRINT("The macos-offscreen display server supports ordinary project execution only.");
+		return nullptr;
+	}
+
+	if (p_parent_window != 0) {
+		r_error = ERR_INVALID_PARAMETER;
+		ERR_PRINT("The macos-offscreen display server cannot be embedded in a native parent window.");
+		return nullptr;
+	}
+
+#if !defined(RD_ENABLED) || !defined(METAL_ENABLED)
+	r_error = ERR_UNAVAILABLE;
+	ERR_PRINT("The macos-offscreen display server requires a build with RenderingDevice and Metal support.");
+	return nullptr;
+#else
+	DisplayServerMacOSOffscreen *display_server = memnew(DisplayServerMacOSOffscreen(p_resolution));
+	r_error = display_server->_initialize_rendering(p_rendering_driver);
+	if (r_error != OK) {
+		ERR_PRINT("The macos-offscreen display server is not yet connected to its surface-less Metal renderer.");
+		memdelete(display_server);
+		return nullptr;
+	}
+	return display_server;
+#endif
+}
+
+Vector<String> DisplayServerMacOSOffscreen::get_rendering_drivers_func() {
+	Vector<String> drivers;
+#if defined(RD_ENABLED) && defined(METAL_ENABLED)
+	drivers.push_back("metal");
+#endif
+	return drivers;
+}
+
+void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+#if defined(RD_ENABLED) && defined(METAL_ENABLED)
+	register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+#endif
+}
+
+Point2i DisplayServerMacOSOffscreen::screen_get_position(int p_screen) const {
+	return Point2i();
+}
+
+Size2i DisplayServerMacOSOffscreen::screen_get_size(int p_screen) const {
+	return logical_size;
+}
+
+Rect2i DisplayServerMacOSOffscreen::screen_get_usable_rect(int p_screen) const {
+	return Rect2i(Point2i(), logical_size);
+}
+
+int DisplayServerMacOSOffscreen::screen_get_dpi(int p_screen) const {
+	return LOGICAL_DPI;
+}
+
+Vector<DisplayServerEnums::WindowID> DisplayServerMacOSOffscreen::get_window_list() const {
+	Vector<DisplayServerEnums::WindowID> windows;
+	windows.push_back(DisplayServerEnums::MAIN_WINDOW_ID);
+	return windows;
+}
+
+DisplayServerEnums::WindowID DisplayServerMacOSOffscreen::get_window_at_screen_position(const Point2i &p_position) const {
+	return Rect2i(Point2i(), logical_size).has_point(p_position) ? DisplayServerEnums::MAIN_WINDOW_ID : DisplayServerEnums::INVALID_WINDOW_ID;
+}
+
+void DisplayServerMacOSOffscreen::window_attach_instance_id(ObjectID p_instance, DisplayServerEnums::WindowID p_window) {
+	if (_is_main_window(p_window)) {
+		attached_instance_id = p_instance;
+	}
+}
+
+ObjectID DisplayServerMacOSOffscreen::window_get_attached_instance_id(DisplayServerEnums::WindowID p_window) const {
+	return _is_main_window(p_window) ? attached_instance_id : ObjectID();
+}
+
+void DisplayServerMacOSOffscreen::window_set_rect_changed_callback(const Callable &p_callable, DisplayServerEnums::WindowID p_window) {
+	if (_is_main_window(p_window)) {
+		rect_changed_callback = p_callable;
+	}
+}
+
+int DisplayServerMacOSOffscreen::window_get_current_screen(DisplayServerEnums::WindowID p_window) const {
+	return _is_main_window(p_window) ? 0 : DisplayServerEnums::INVALID_SCREEN;
+}
+
+void DisplayServerMacOSOffscreen::window_set_size(const Size2i p_size, DisplayServerEnums::WindowID p_window) {
+	if (!_is_main_window(p_window)) {
+		return;
+	}
+
+	const Size2i new_size = _sanitize_resolution(p_size);
+	if (logical_size == new_size) {
+		return;
+	}
+
+	logical_size = new_size;
+	if (rect_changed_callback.is_valid()) {
+		rect_changed_callback.call(Rect2i(Point2i(), logical_size));
+	}
+}
+
+Size2i DisplayServerMacOSOffscreen::window_get_size(DisplayServerEnums::WindowID p_window) const {
+	return _is_main_window(p_window) ? logical_size : Size2i();
+}
