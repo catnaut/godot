@@ -33,6 +33,7 @@
 #if defined(RD_ENABLED)
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server.h"
 #if defined(METAL_ENABLED)
 #include "drivers/metal/rendering_context_driver_metal.h"
 #endif
@@ -152,10 +153,18 @@ Vector<String> DisplayServerMacOSOffscreen::get_rendering_drivers_func() {
 	return drivers;
 }
 
-void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+bool DisplayServerMacOSOffscreen::is_available() {
 #if defined(RD_ENABLED) && defined(METAL_ENABLED)
-	register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+	return true;
+#else
+	return false;
 #endif
+}
+
+void DisplayServerMacOSOffscreen::register_offscreen_driver() {
+	if (is_available()) {
+		register_create_function("macos-offscreen", create_func, get_rendering_drivers_func);
+	}
 }
 
 Point2i DisplayServerMacOSOffscreen::screen_get_position(int p_screen) const {
@@ -163,15 +172,31 @@ Point2i DisplayServerMacOSOffscreen::screen_get_position(int p_screen) const {
 }
 
 Size2i DisplayServerMacOSOffscreen::screen_get_size(int p_screen) const {
-	return logical_size;
+	return _get_screen_index(p_screen) == 0 ? logical_size : Size2i();
 }
 
 Rect2i DisplayServerMacOSOffscreen::screen_get_usable_rect(int p_screen) const {
-	return Rect2i(Point2i(), logical_size);
+	return _get_screen_index(p_screen) == 0 ? Rect2i(Point2i(), logical_size) : Rect2i();
 }
 
 int DisplayServerMacOSOffscreen::screen_get_dpi(int p_screen) const {
 	return LOGICAL_DPI;
+}
+
+Ref<Image> DisplayServerMacOSOffscreen::screen_get_image(int p_screen) const {
+	if (_get_screen_index(p_screen) != 0) {
+		return Ref<Image>();
+	}
+
+#if !defined(RD_ENABLED) || !defined(METAL_ENABLED)
+	return Ref<Image>();
+#else
+	RenderingServer *rendering_server = RenderingServer::get_singleton();
+	if (rendering_server == nullptr) {
+		return Ref<Image>();
+	}
+	return rendering_server->screen_get_output_image(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 }
 
 Vector<DisplayServerEnums::WindowID> DisplayServerMacOSOffscreen::get_window_list() const {
@@ -213,6 +238,22 @@ void DisplayServerMacOSOffscreen::window_set_size(const Size2i p_size, DisplaySe
 	if (logical_size == new_size) {
 		return;
 	}
+
+#if defined(RD_ENABLED)
+	Error err = ERR_UNAVAILABLE;
+	RenderingServer *rendering_server = RenderingServer::get_singleton();
+	if (rendering_server != nullptr) {
+		err = rendering_server->screen_resize(DisplayServerEnums::MAIN_WINDOW_ID, new_size);
+	} else if (rendering_device != nullptr) {
+		// During early startup this object and the RenderingDevice share a thread;
+		// RenderingServerDefault is not yet available to marshal the request.
+		err = rendering_device->screen_resize(DisplayServerEnums::MAIN_WINDOW_ID, new_size);
+	}
+	if (err != OK) {
+		ERR_PRINT(vformat("Could not resize the macOS GPU offscreen output to %dx%d.", new_size.x, new_size.y));
+		return;
+	}
+#endif
 
 	logical_size = new_size;
 	if (rect_changed_callback.is_valid()) {

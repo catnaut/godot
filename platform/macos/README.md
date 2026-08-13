@@ -19,3 +19,5 @@ packaging macOS export templates.
   - Instructions on using the compiled export templates to export a project.
 - [Running Godot apps on macOS](https://docs.godotengine.org/en/latest/tutorials/export/running_on_macos.html)
   - Instructions on running Godot projects on macOS.
+- [macOS GPU Offscreen Mode](GPU_OFFSCREEN_MODE.md)
+  - Runs ordinary Forward+ projects on Metal without a native window or presentation.
