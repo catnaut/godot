@@ -7912,7 +7912,7 @@ void RenderingDevice::swap_buffers(bool p_present) {
 
 void RenderingDevice::submit() {
 	ERR_RENDER_THREAD_GUARD();
-	ERR_FAIL_COND_MSG(is_main_instance, "Only local devices can submit and sync.");
+	ERR_FAIL_COND_MSG(!explicit_submit_allowed, "Explicit submit and sync are disabled for this RenderingDevice.");
 	ERR_FAIL_COND_MSG(local_device_processing, "device already submitted, call sync to wait until done.");
 
 	_end_frame();
@@ -7922,7 +7922,7 @@ void RenderingDevice::submit() {
 
 void RenderingDevice::sync() {
 	ERR_RENDER_THREAD_GUARD();
-	ERR_FAIL_COND_MSG(is_main_instance, "Only local devices can submit and sync.");
+	ERR_FAIL_COND_MSG(!explicit_submit_allowed, "Explicit submit and sync are disabled for this RenderingDevice.");
 	ERR_FAIL_COND_MSG(!local_device_processing, "sync can only be called after a submit");
 
 	_begin_frame(true);
@@ -8341,19 +8341,34 @@ void RenderingDevice::_flush_and_stall_for_all_frames(bool p_begin_frame) {
 }
 
 Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServerEnums::WindowID p_main_window) {
+	InitializationOptions options;
+	options.present_window = p_main_window;
+	if (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID && singleton == this) {
+		options = InitializationOptions::make_main_device(p_main_window);
+	}
+
+	return initialize(p_context, options);
+}
+
+Error RenderingDevice::initialize(RenderingContextDriver *p_context, const InitializationOptions &p_options) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_NULL_V(p_context, ERR_INVALID_PARAMETER);
+
+	const bool main_device = p_options.device_role == InitializationOptions::DeviceRole::MAIN;
+	ERR_FAIL_COND_V_MSG(main_device && singleton != this, ERR_INVALID_PARAMETER, "Only the RenderingDevice singleton can use the main-device role.");
 
 	Error err;
 	RenderingContextDriver::SurfaceID main_surface = 0;
-	is_main_instance = (singleton == this) && (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID);
-	if (p_main_window != DisplayServerEnums::INVALID_WINDOW_ID) {
+	explicit_submit_allowed = !main_device;
+	if (p_options.present_window != DisplayServerEnums::INVALID_WINDOW_ID) {
 		// Retrieve the surface from the main window if it was specified.
-		main_surface = p_context->surface_get_from_window(p_main_window);
+		main_surface = p_context->surface_get_from_window(p_options.present_window);
 		ERR_FAIL_COND_V(main_surface == 0, FAILED);
 	}
 
 	context = p_context;
 	driver = context->driver_create();
+	ERR_FAIL_NULL_V_MSG(driver, ERR_CANT_CREATE, "Failed to create RenderingDevice driver.");
 
 	print_verbose("Devices:");
 	int32_t device_index = Engine::get_singleton()->get_gpu_index();
@@ -8372,7 +8387,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		String vendor = _get_device_vendor_name(device_option);
 		String type = _get_device_type_name(device_option);
 		bool present_supported = main_surface != 0 ? context->device_supports_present(i, main_surface) : false;
-		print_verbose("  #" + itos(i) + ": " + vendor + " " + name + " - " + (present_supported ? "Supported" : "Unsupported") + ", " + type);
+		const String presentation_status = main_surface != 0 ? (present_supported ? "Supported" : "Unsupported") : "Surface-less";
+		print_verbose("  #" + itos(i) + ": " + vendor + " " + name + " - " + presentation_status + ", " + type);
 		if (detect_device && (present_supported || main_surface == 0)) {
 			// If a window was specified, present must be supported by the device to be available as an option.
 			// Assign a score for each type of device and prefer the device with the higher score.
@@ -8384,10 +8400,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 	}
 
-	ERR_FAIL_COND_V_MSG((device_index < 0) || (device_index >= int32_t(device_count)), ERR_CANT_CREATE, "None of the devices supports both graphics and present queues.");
+	ERR_FAIL_COND_V_MSG((device_index < 0) || (device_index >= int32_t(device_count)), ERR_CANT_CREATE, main_surface != 0 ? "None of the devices supports both graphics and present queues." : "No suitable graphics device was found.");
 
 	uint32_t frame_count = 1;
-	if (main_surface != 0) {
+	if (main_device || main_surface != 0) {
 		frame_count = MAX(2U, uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")));
 	}
 
@@ -8398,8 +8414,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	err = driver->initialize(device_index, frame_count);
 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
 
-	if (is_main_instance) {
-		// Only the singleton instance with a display should print this information.
+	if (main_device) {
+		// Main renderers report the selected API and physical device even when
+		// they intentionally have no presentation surface.
 		String rendering_method;
 		if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
 			rendering_method = "Forward Mobile";
@@ -8418,16 +8435,21 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	main_queue_bits.set_flag(RDD::COMMAND_QUEUE_FAMILY_GRAPHICS_BIT);
 	main_queue_bits.set_flag(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
 
-#if !FORCE_SEPARATE_PRESENT_QUEUE
-	// Needing to use a separate queue for presentation is an edge case that remains to be seen what hardware triggers it at all.
-	main_queue_family = driver->command_queue_family_get(main_queue_bits, main_surface);
-	if (!main_queue_family && (main_surface != 0))
-#endif
-	{
-		// If it was not possible to find a main queue that supports the surface, we attempt to get two different queues instead.
+	if (main_surface == 0) {
 		main_queue_family = driver->command_queue_family_get(main_queue_bits);
-		present_queue_family = driver->command_queue_family_get(BitField<RDD::CommandQueueFamilyBits>(), main_surface);
-		ERR_FAIL_COND_V(!present_queue_family, FAILED);
+	} else {
+		bool needs_separate_present_queue = true;
+#if !FORCE_SEPARATE_PRESENT_QUEUE
+		// Needing to use a separate queue for presentation is an edge case that remains to be seen what hardware triggers it at all.
+		main_queue_family = driver->command_queue_family_get(main_queue_bits, main_surface);
+		needs_separate_present_queue = !main_queue_family;
+#endif
+		if (needs_separate_present_queue) {
+			// If it was not possible to find a main queue that supports the surface, use separate graphics and presentation queues.
+			main_queue_family = driver->command_queue_family_get(main_queue_bits);
+			present_queue_family = driver->command_queue_family_get(BitField<RDD::CommandQueueFamilyBits>(), main_surface);
+			ERR_FAIL_COND_V(!present_queue_family, FAILED);
+		}
 	}
 
 	ERR_FAIL_COND_V(!main_queue_family, FAILED);
@@ -8601,8 +8623,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	raytracing_list = RaytracingList();
 
 	bool project_pipeline_cache_enable = GLOBAL_GET("rendering/rendering_device/pipeline_cache/enable");
-	if (is_main_instance && project_pipeline_cache_enable) {
-		// Only the instance that is not a local device and is also the singleton is allowed to manage a pipeline cache.
+	if (main_device && project_pipeline_cache_enable) {
+		// Main renderers manage the project pipeline cache whether or not they
+		// have a native presentation surface.
 		pipeline_cache_file_path = vformat("user://vulkan/pipelines.%s.%s",
 				OS::get_singleton()->get_current_rendering_method(),
 				device.name.validate_filename().replace_char(' ', '_').to_lower());
